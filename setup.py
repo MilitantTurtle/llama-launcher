@@ -13,6 +13,7 @@ import sys
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
+SETTINGS_PATH = APP_DIR / "settings.json"
 MODELS_PATH = APP_DIR / "models.json"
 AUTOMATIC_DEVICE = "auto"
 CPU_DEVICE = "none"
@@ -166,7 +167,7 @@ def quant_recommendation_report(executable: Path | None = None) -> dict:
             "MoE 35B-A3B at UD-Q4_K_XL or IQ3_XXS (MoE offload with batch/ubatch 2048)",
         ]
     elif vram_gib >= 6.5:
-        tier = "8 GiB VRAM class" + (" + 24+ GiB RAM" if ram_gib >= 24 else "")
+        tier = "8 GB VRAM class" + (" + 24+ GB RAM" if ram_gib >= 24 else "")
         picks = [
             "Full GPU (fastest): Dense 4B-9B at Q4_K_M / UD-Q4_K_XL",
             (
@@ -325,6 +326,17 @@ def save_setup(
     )
     if not MODELS_PATH.exists():
         write_json_atomic(MODELS_PATH, {"version": 1, "models": []})
+    if SETTINGS_PATH.is_file():
+        try:
+            existing_settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing_settings = None
+        if isinstance(existing_settings, dict):
+            existing_settings["llama_server_executable"] = str(executable)
+            existing_settings["opencode_sync"] = bool(opencode_sync)
+            existing_settings["opencode_config_path"] = opencode_config_path.strip()
+            existing_settings["opencode_app_path"] = opencode_app_path.strip()
+            write_json_atomic(SETTINGS_PATH, existing_settings)
     return executable
 
 
@@ -375,8 +387,18 @@ def graphical_setup() -> bool:
     # --- Tab 1: Runtime & Devices ---
     dl_bar = ttk.Frame(tab_runtime)
     dl_bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-    ttk.Label(dl_bar, text="Need llama.cpp? Download win-cuda-12.4-x64 + cudart (NVIDIA) or win-vulkan-x64 (AMD/Intel):").pack(side="left")
-    ttk.Button(dl_bar, text="Download llama.cpp", command=lambda: open_url(RECOMMENDED_LINKS["llama_cpp_releases"])).pack(side="right", padx=(8, 0))
+    dl_bar.columnconfigure(0, weight=1)
+    ttk.Label(
+        dl_bar,
+        text="Need llama.cpp? Download win-cuda-12.4-x64 + cudart (NVIDIA) or win-vulkan-x64 (AMD/Intel):",
+        wraplength=430,
+        justify="left",
+    ).grid(row=0, column=0, sticky="w")
+    ttk.Button(
+        dl_bar,
+        text="Download llama.cpp",
+        command=lambda: open_url(RECOMMENDED_LINKS["llama_cpp_releases"]),
+    ).grid(row=0, column=1, sticky="e", padx=(8, 0))
 
     ttk.Label(tab_runtime, text="Default llama.cpp folder or llama-server.exe (use v1.1.1+ for Qwen 4 / MTP / --ple)").grid(row=1, column=0, columnspan=3, sticky="w")
     ttk.Entry(tab_runtime, textvariable=folder, width=60).grid(row=2, column=0, padx=(0, 8), pady=(4, 10), sticky="ew")

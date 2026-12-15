@@ -1893,18 +1893,36 @@ el("setup-guide-modal").addEventListener("click", (event) => {
 document.querySelectorAll(".guide-tab").forEach((tab) => {
   tab.addEventListener("click", () => switchGuideTab(tab.dataset.guideTab));
 });
+function syncArchetypeHighlight() {
+  const params = el("advisor-params").value.trim();
+  const active = el("advisor-active").value.trim();
+  const ctx = el("advisor-context").value.trim();
+  document.querySelectorAll(".advisor-archetype").forEach((button) => {
+    const matches = (button.dataset.params || "") === params
+      && (button.dataset.active || "") === active
+      && (button.dataset.context || "") === ctx;
+    button.classList.toggle("active", matches);
+  });
+}
+
 document.querySelectorAll(".advisor-archetype").forEach((button) => {
   button.addEventListener("click", () => {
     el("advisor-params").value = button.dataset.params || "9";
     el("advisor-active").value = button.dataset.active || "";
     el("advisor-context").value = button.dataset.context || "32768";
+    syncArchetypeHighlight();
     refreshAdvisor();
   });
 });
+for (const inputId of ["advisor-params", "advisor-active", "advisor-context"]) {
+  el(inputId).addEventListener("input", syncArchetypeHighlight);
+}
 el("advisor-calc-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  syncArchetypeHighlight();
   refreshAdvisor();
 });
+syncArchetypeHighlight();
 el("log-toggle").addEventListener("click", toggleLogPanel);
 el("refresh-log").addEventListener("click", refreshLog);
 el("group-model-form").addEventListener("submit", saveModelGroup);

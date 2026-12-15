@@ -757,22 +757,58 @@ def fast_tray_service_status(config: dict) -> list[dict]:
 
 
 def copy_text_to_clipboard(text: str) -> bool:
-    """Copy plain text to the Windows clipboard."""
+    """Copy plain Unicode text to the Windows clipboard."""
     if os.name != "nt":
         return False
-    clip = shutil.which("clip") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "clip.exe")
-    if not Path(clip).is_file():
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = (ctypes.c_void_p,)
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+    user32.OpenClipboard.argtypes = (wintypes.HWND,)
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = ()
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = (wintypes.UINT, ctypes.c_void_p)
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = ()
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\x00\x00"
+    opened = False
+    for _ in range(3):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
         return False
-    completed = subprocess.run(
-        [clip],
-        input=text,
-        text=True,
-        encoding="utf-8",
-        timeout=3,
-        check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    return completed.returncode == 0
+    hmem = None
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(0x0002, len(data))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(13, hmem):
+            return False
+        hmem = None
+        return True
+    finally:
+        if hmem is not None:
+            kernel32.GlobalFree(hmem)
+        user32.CloseClipboard()
 
 
 def system_resources() -> dict:
@@ -1052,9 +1088,14 @@ def recommend_quants_for_system(
             placement_label = "Full GPU (fastest)"
             speed_note = "All weights + context fit in VRAM"
         elif is_moe and vram_budget >= 3.5 and needed_total <= total_budget:
-            placement = "moe_offload"
-            placement_label = "GPU + RAM MoE offload"
-            speed_note = "Attention + KV in VRAM, routed experts in RAM (use batch/ubatch 2048)"
+            if needed_total <= total_budget * 0.78:
+                placement = "moe_offload"
+                placement_label = "GPU + RAM MoE offload"
+                speed_note = "Attention + KV in VRAM, routed experts in RAM (use batch/ubatch 2048)"
+            else:
+                placement = "moe_offload_tight"
+                placement_label = "GPU + RAM MoE offload (tight)"
+                speed_note = "Saturates most available RAM; choose Q4/IQ4/IQ3_XXS for safer OS headroom"
         elif vram_budget > 0 and needed_total <= total_budget:
             placement = "cpu_spill"
             placement_label = "Partial CPU/RAM spill (slow)"
@@ -1083,10 +1124,16 @@ def recommend_quants_for_system(
                 best_pick = entry
             elif runner_up is None:
                 runner_up = entry
-    if best_pick is None:
-        for entry in evaluations:
-            if entry["placement"] in {"cpu_spill", "cpu_only"}:
-                best_pick = entry
+    if best_pick is None or runner_up is None:
+        for allowed in ("moe_offload_tight", "cpu_spill", "cpu_only"):
+            for entry in evaluations:
+                if entry["runtime"] == "stock" and entry["placement"] == allowed:
+                    if best_pick is None:
+                        best_pick = entry
+                    elif runner_up is None and entry is not best_pick:
+                        runner_up = entry
+                        break
+            if best_pick is not None and runner_up is not None:
                 break
 
     if vram_gib >= 20:

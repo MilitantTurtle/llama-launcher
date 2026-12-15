@@ -470,6 +470,7 @@ pre { min-height: 170px; max-height: 400px; margin: 0; padding: 18px; overflow: 
 .advisor-placement { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; font-size: .65rem; font-weight: 800; width: fit-content; }
 .advisor-placement.full_gpu { color: #86efac; background: rgba(110,231,183,.13); }
 .advisor-placement.moe_offload { color: #d8ccff; background: rgba(167,139,250,.15); }
+.advisor-placement.moe_offload_tight { color: #fde68a; background: rgba(251,191,36,.14); }
 .advisor-placement.cpu_spill { color: #fde68a; background: rgba(251,191,36,.14); }
 .advisor-placement.cpu_only { color: #93c5fd; background: rgba(96,165,250,.14); }
 .advisor-placement.too_large { color: #fda4af; background: rgba(251,113,133,.13); }

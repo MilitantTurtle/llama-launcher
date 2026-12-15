@@ -662,13 +662,16 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
         self.assertIn("8 GB VRAM", rec["tier"])
         self.assertIsNotNone(rec["best_pick"])
         self.assertEqual(rec["best_pick"]["placement"], "moe_offload")
+        self.assertIn("Q4_K_M", rec["best_pick"]["quant"])
+        q6 = next(e for e in rec["evaluations"] if e["quant"] == "Q6_K")
+        self.assertEqual(q6["placement"], "moe_offload_tight")
         self.assertTrue(any(p["quant"].startswith("PTQ1_0") for p in rec["evaluations"]))
 
         with mock.patch.object(first_run, "detect_nvidia_vram_mib", return_value=(8192, ["RTX 3060 Ti (8.0 GiB)"])), mock.patch.object(
             first_run, "detect_system_memory_mib", return_value=32768
         ):
             report = first_run.quant_recommendation_report()
-            self.assertIn("8 GiB VRAM", report["tier"])
+            self.assertIn("8 GB VRAM", report["tier"])
             self.assertIn("llama_cpp_releases", report["links"])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -752,6 +755,42 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
             jsonc_path.write_text(raw_jsonc, encoding="utf-8")
             self.assertFalse(app.sync_opencode_config({"sync": True, "config_path": jsonc_path, "app": ""}, models, 8000))
             self.assertEqual(jsonc_path.read_text(encoding="utf-8"), raw_jsonc)
+
+    def test_save_setup_updates_existing_settings_and_opencode_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server_exe = root / "stock" / "llama-server.exe"
+            prism_exe = root / "prism" / "llama-server.exe"
+            server_exe.parent.mkdir()
+            prism_exe.parent.mkdir()
+            server_exe.write_text("", encoding="utf-8")
+            prism_exe.write_text("", encoding="utf-8")
+
+            settings_path = root / "settings.json"
+            settings_path.write_text(
+                json.dumps({"llama_server_executable": "C:/old/llama-server.exe", "opencode_sync": False}),
+                encoding="utf-8",
+            )
+            oc_cfg = root / "opencode.json"
+            oc_cfg.write_text("{}", encoding="utf-8")
+
+            with mock.patch.object(first_run, "CONFIG_PATH", root / "config.json"), mock.patch.object(
+                first_run, "MODELS_PATH", root / "models.json"
+            ), mock.patch.object(first_run, "SETTINGS_PATH", settings_path):
+                first_run.save_setup(
+                    str(server_exe),
+                    prismml_location=str(prism_exe),
+                    opencode_sync=True,
+                    opencode_config_path=str(oc_cfg),
+                )
+
+            cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+            updated_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertIn("prismml", cfg["server"]["builds"])
+            self.assertTrue(cfg["opencode"]["sync"])
+            self.assertEqual(Path(updated_settings["llama_server_executable"]), server_exe.resolve())
+            self.assertTrue(updated_settings["opencode_sync"])
+            self.assertEqual(updated_settings["opencode_config_path"], str(oc_cfg))
 
     def test_tray_menu_prepares_models_active_actions_and_services(self) -> None:
         launched = []
