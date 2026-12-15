@@ -905,6 +905,7 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
             fake_oc = Path(tmp) / "OpenCode.exe"
             fake_oc.write_text("", encoding="utf-8")
             manager = mock.MagicMock()
+            manager.registry.resolve.return_value = ({"id": "q4", "context": 65536, "mtp_supported": True}, {"id": "q4-think"})
             manager.launch.return_value = {
                 "current": {
                     "name": "Qwen 4 — Thinking",
@@ -1006,6 +1007,108 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
             self.assertEqual(captured[0][3], "Launch failed")
             self.assertEqual(captured[0][4], "Model file missing")
             self.assertEqual(captured[1][2], app.WindowsTrayIcon.NIIF_INFO)
+
+    def test_tray_launch_options_and_apply_restart(self) -> None:
+        model_mtp = {"id": "q4", "context": 65536, "mtp_supported": True}
+        model_plain = {"id": "q36", "context": 64000, "mtp_supported": False}
+        profile_64k = {"id": "p64", "context": 65536, "performance": {"cache_type_k": "f16", "cache_type_v": "f16"}}
+        profile_128k = {"id": "p128", "context": 131072, "performance": {"cache_type_k": "q8_0", "cache_type_v": "q8_0"}}
+
+        # Auto KV keeps defaults untouched when Context is Profile default, switches to q8_0 at 128K+, f16 below
+        self.assertEqual(app.resolve_tray_launch_options(model_mtp, profile_64k, app.default_tray_launch_options()), {})
+        self.assertEqual(
+            app.resolve_tray_launch_options(model_mtp, profile_64k, {"context": 131072, "kv_cache": "auto", "mtp": True}),
+            {"context": 131072, "cache_type_k": "q8_0", "cache_type_v": "q8_0", "mtp": True},
+        )
+        self.assertEqual(
+            app.resolve_tray_launch_options(model_plain, profile_128k, {"context": 65536, "kv_cache": "auto", "mtp": True}),
+            {"context": 65536, "cache_type_k": "f16", "cache_type_v": "f16"},
+        )
+        self.assertEqual(
+            app.resolve_tray_launch_options(model_plain, profile_64k, {"context": None, "kv_cache": "q8_f16", "mtp": None}),
+            {"cache_type_k": "q8_0", "cache_type_v": "f16"},
+        )
+        self.assertEqual(
+            app.resolve_tray_launch_options(model_plain, profile_64k, {"context": 131072, "kv_cache": "default", "mtp": None}),
+            {"context": 131072},
+        )
+
+        # Flat status summary (real LaunchManager.status shape) formats context, KV, and MTP
+        flat_summary = app.summarize_tray_launch({
+            "status": "running",
+            "name": "Qwen 4 — Thinking",
+            "port": 8000,
+            "resolved_options": {
+                "context": 131072,
+                "mtp": False,
+                "performance": {"cache_type_k": "q8_0", "cache_type_v": "q8_0"},
+            },
+        })
+        self.assertEqual(flat_summary, "Qwen 4 — Thinking ready (port 8000 · 131072 ctx · q8_0 KV · MTP off)")
+
+        # Tray menu option state transitions & apply callback
+        applied = []
+        tray = app.WindowsTrayIcon(
+            "http://127.0.0.1:8766/",
+            Path("unused.ico"),
+            on_stop=lambda: None,
+            on_quit=lambda: None,
+            on_apply_options=lambda: applied.append(tray.get_launch_options()),
+        )
+        prep = tray._prepare_menu_data({"running": True, "external": False, "can_stop": True})
+        self.assertFalse(prep["has_overrides"])
+        cmd_128k = next(item["cmd_id"] for item in prep["context_items"] if item["value"] == 131072)
+        cmd_q8_f16 = next(item["cmd_id"] for item in prep["kv_items"] if item["value"] == "q8_f16")
+        cmd_mtp_off = next(item["cmd_id"] for item in prep["mtp_items"] if item["value"] is False)
+        self.assertTrue(tray._handle_command(cmd_128k))
+        self.assertTrue(tray._handle_command(cmd_q8_f16))
+        self.assertTrue(tray._handle_command(cmd_mtp_off))
+        self.assertEqual(tray.get_launch_options(), {"context": 131072, "kv_cache": "q8_f16", "mtp": False})
+        prep2 = tray._prepare_menu_data({"running": True, "external": False, "can_stop": True})
+        self.assertTrue(prep2["has_overrides"])
+        self.assertIn("128K", prep2["options_label"])
+        self.assertTrue(tray._handle_command(app.WindowsTrayIcon.CMD_APPLY_OPTIONS))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not applied:
+            time.sleep(0.02)
+        self.assertEqual(applied, [{"context": 131072, "kv_cache": "q8_f16", "mtp": False}])
+        self.assertTrue(tray._handle_command(prep2["reset_cmd"]))
+        self.assertEqual(tray.get_launch_options(), app.default_tray_launch_options())
+
+        # Handler integration passes resolved tray options to launch and restart_current(options_override=...)
+        events = []
+        manager = mock.MagicMock()
+        manager.registry.resolve.return_value = (model_mtp, profile_64k)
+        manager.status.return_value = {"status": "running", "id": "p64", "external": False}
+        manager.launch.return_value = {
+            "status": "running",
+            "name": "Qwen 4 — Thinking",
+            "port": 8000,
+            "resolved_options": {
+                "context": 131072,
+                "mtp": True,
+                "performance": {"cache_type_k": "q8_0", "cache_type_v": "q8_0"},
+            },
+        }
+        manager.restart_current.return_value = manager.launch.return_value
+        handlers = app.build_tray_handlers(
+            manager,
+            {"services": {}},
+            mock.MagicMock(service_lock=threading.Lock()),
+            notify=lambda t, m, error=False: events.append((t, m, error)),
+            get_launch_options=lambda: {"context": 131072, "kv_cache": "auto", "mtp": True},
+        )
+        handlers["launch"]("p64")
+        handlers["apply_options"]()
+        manager.launch.assert_called_once_with("p64", {"context": 131072, "cache_type_k": "q8_0", "cache_type_v": "q8_0", "mtp": True})
+        manager.restart_current.assert_called_once_with(options_override={"context": 131072, "cache_type_k": "q8_0", "cache_type_v": "q8_0", "mtp": True})
+        self.assertEqual(
+            events,
+            [
+                ("Model ready", "Qwen 4 — Thinking ready (port 8000 · 131072 ctx · q8_0 KV · MTP on)", False),
+                ("Model restarted", "Qwen 4 — Thinking ready (port 8000 · 131072 ctx · q8_0 KV · MTP on)", False),
+            ],
+        )
 
 
 if __name__ == "__main__":

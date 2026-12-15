@@ -3339,7 +3339,7 @@ class LaunchManager:
             self._notify_active_change(None)
             return {"status": "idle", "last": self.last}
 
-    def restart_current(self) -> dict:
+    def restart_current(self, options_override: dict | None = None) -> dict:
         with self.lock:
             self._refresh_locked()
             if self.process is None or not self.current:
@@ -3347,7 +3347,11 @@ class LaunchManager:
             if self.current.get("external") or not self.current.get("id"):
                 raise RuntimeError("Cannot restart an externally launched llama-server; stop it and launch a Launchpad profile instead")
             profile_id = str(self.current["id"])
-            custom_options = copy.deepcopy(self.current.get("custom_options") or {})
+            custom_options = (
+                copy.deepcopy(self.current.get("custom_options") or {})
+                if options_override is None
+                else copy.deepcopy(options_override)
+            )
             LOGGER.info("Restarting profile=%s", profile_id)
             self.stop()
             server_port = int(self.config["server"]["port"])
@@ -3894,8 +3898,10 @@ class WindowsTrayIcon:
     CMD_OPEN_API = 1006
     CMD_COPY_API_URL = 1007
     CMD_COPY_ALIAS = 1008
+    CMD_APPLY_OPTIONS = 1009
     CMD_LAUNCH_BASE = 2000
     CMD_SERVICE_BASE = 3000
+    CMD_OPTION_BASE = 4000
 
     def __init__(
         self,
@@ -3909,6 +3915,7 @@ class WindowsTrayIcon:
         on_copy_text=None,
         on_service_action=None,
         on_open_opencode=None,
+        on_apply_options=None,
     ) -> None:
         self.url = url
         self.icon_path = icon_path
@@ -3920,8 +3927,11 @@ class WindowsTrayIcon:
         self.on_copy_text = on_copy_text
         self.on_service_action = on_service_action
         self.on_open_opencode = on_open_opencode
+        self.on_apply_options = on_apply_options
         self._launch_commands: dict[int, str] = {}
         self._service_commands: dict[int, tuple] = {}
+        self._option_commands: dict[int, tuple] = {}
+        self._launch_options: dict = default_tray_launch_options()
         self._active_api_open_url = ""
         self._active_api_copy_url = ""
         self._active_alias = ""
@@ -3975,11 +3985,16 @@ class WindowsTrayIcon:
             nid.dwInfoFlags = self.NIIF_ERROR if error else self.NIIF_INFO
             return bool(ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid)))
 
+    def get_launch_options(self) -> dict:
+        with self._notify_lock:
+            return dict(self._launch_options)
+
     def _prepare_menu_data(self, state: dict) -> dict:
         running = bool(state.get("running"))
         running_port = state.get("running_port") if running else None
         self._launch_commands = {}
         self._service_commands = {}
+        self._option_commands = {}
         self._active_api_open_url = f"http://127.0.0.1:{running_port}/v1/models" if running_port else ""
         self._active_api_copy_url = f"http://127.0.0.1:{running_port}/v1" if running_port else ""
         self._active_alias = str(state.get("running_alias") or "").strip() if running else ""
@@ -4034,6 +4049,54 @@ class WindowsTrayIcon:
                 "actions": actions,
             })
 
+        launch_opts = self.get_launch_options()
+        next_option_id = self.CMD_OPTION_BASE
+
+        def add_option_choice(key: str, value, label: str, checked: bool) -> dict:
+            nonlocal next_option_id
+            cmd_id = next_option_id
+            next_option_id += 1
+            self._option_commands[cmd_id] = (key, value)
+            return {"cmd_id": cmd_id, "label": label, "checked": checked, "value": value}
+
+        context_items = [
+            add_option_choice("context", value, label, launch_opts.get("context") == value)
+            for label, value in (
+                ("Profile default", None),
+                ("32K (32768)", 32768),
+                ("64K (65536)", 65536),
+                ("128K (131072)", 131072),
+                ("256K (262144)", 262144),
+            )
+        ]
+        kv_items = [
+            add_option_choice("kv_cache", value, label, launch_opts.get("kv_cache", "auto") == value)
+            for label, value in (
+                ("Auto (q8_0 at 128K+, f16 below)", "auto"),
+                ("Profile default", "default"),
+                ("f16 (exact default)", "f16"),
+                ("q8_0 (fast 128K / low VRAM)", "q8_0"),
+                ("Mixed (K q8_0 / V f16)", "q8_f16"),
+            )
+        ]
+        mtp_items = [
+            add_option_choice("mtp", value, label, launch_opts.get("mtp") is value)
+            for label, value in (
+                ("Profile default", None),
+                ("Off", False),
+                ("On (supported models)", True),
+            )
+        ]
+        reset_cmd = next_option_id
+        self._option_commands[reset_cmd] = ("reset", None)
+        has_overrides = launch_opts != default_tray_launch_options()
+        options_summary = format_tray_options_summary(launch_opts)
+        options_label = (
+            f"Launch options ({options_summary})"[:120]
+            if has_overrides
+            else "Launch options (KV: Auto 128K+)"
+        )
+
         return {
             "running": running,
             "running_name": str(state.get("running_name") or "llama-server"),
@@ -4041,6 +4104,13 @@ class WindowsTrayIcon:
             "can_stop": bool(state.get("can_stop", True)),
             "model_groups": model_groups,
             "service_groups": service_groups,
+            "context_items": context_items,
+            "kv_items": kv_items,
+            "mtp_items": mtp_items,
+            "reset_cmd": reset_cmd,
+            "has_overrides": has_overrides,
+            "options_summary": options_summary,
+            "options_label": options_label,
         }
 
     def _handle_command(self, command: int) -> bool:
@@ -4052,6 +4122,19 @@ class WindowsTrayIcon:
             return True
         if command == self.CMD_RESTART and self.on_restart is not None:
             threading.Thread(target=self.on_restart, name="launchpad-restart-model", daemon=True).start()
+            return True
+        if command == self.CMD_APPLY_OPTIONS and self.on_apply_options is not None:
+            threading.Thread(target=self.on_apply_options, name="launchpad-apply-tray-options", daemon=True).start()
+            return True
+        if command in self._option_commands:
+            key, value = self._option_commands[command]
+            with self._notify_lock:
+                if key == "reset":
+                    self._launch_options = default_tray_launch_options()
+                else:
+                    self._launch_options[key] = value
+                summary = format_tray_options_summary(self._launch_options)
+            self.show_notification("Tray launch options", summary)
             return True
         if command == self.CMD_OPEN_API and self._active_api_open_url:
             webbrowser.open(self._active_api_open_url)
@@ -4119,6 +4202,47 @@ class WindowsTrayIcon:
                 user32.AppendMenuW(menu, self.MF_STRING | self.MF_GRAYED, 0, label[:120])
                 user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, self.MF_STRING, self.CMD_OPEN, "Open Launchpad")
+            options_menu = user32.CreatePopupMenu()
+            ctx_menu = user32.CreatePopupMenu()
+            for index, item in enumerate(prepared["context_items"]):
+                if index == 1:
+                    user32.AppendMenuW(ctx_menu, self.MF_SEPARATOR, 0, None)
+                flags = self.MF_STRING | (self.MF_CHECKED if item["checked"] else 0)
+                user32.AppendMenuW(ctx_menu, flags, item["cmd_id"], item["label"])
+            user32.AppendMenuW(options_menu, self.MF_POPUP, ctx_menu, "Context")
+
+            kv_menu = user32.CreatePopupMenu()
+            for index, item in enumerate(prepared["kv_items"]):
+                if index == 2:
+                    user32.AppendMenuW(kv_menu, self.MF_SEPARATOR, 0, None)
+                flags = self.MF_STRING | (self.MF_CHECKED if item["checked"] else 0)
+                user32.AppendMenuW(kv_menu, flags, item["cmd_id"], item["label"])
+            user32.AppendMenuW(options_menu, self.MF_POPUP, kv_menu, "KV cache")
+
+            mtp_menu = user32.CreatePopupMenu()
+            for item in prepared["mtp_items"]:
+                flags = self.MF_STRING | (self.MF_CHECKED if item["checked"] else 0)
+                user32.AppendMenuW(mtp_menu, flags, item["cmd_id"], item["label"])
+            user32.AppendMenuW(options_menu, self.MF_POPUP, mtp_menu, "MTP draft head")
+
+            can_apply = running and prepared["can_stop"] and not prepared["external"]
+            if running and self.on_apply_options is not None:
+                user32.AppendMenuW(options_menu, self.MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(
+                    options_menu,
+                    self.MF_STRING | (0 if can_apply else self.MF_GRAYED),
+                    self.CMD_APPLY_OPTIONS,
+                    "Apply options & restart active model",
+                )
+            user32.AppendMenuW(options_menu, self.MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(
+                options_menu,
+                self.MF_STRING | (0 if prepared["has_overrides"] else self.MF_GRAYED),
+                prepared["reset_cmd"],
+                "Reset to defaults",
+            )
+            user32.AppendMenuW(menu, self.MF_POPUP, options_menu, prepared["options_label"])
+
             if prepared["model_groups"] and self.on_launch is not None:
                 launch_menu = user32.CreatePopupMenu()
                 for model in prepared["model_groups"]:
@@ -4145,6 +4269,13 @@ class WindowsTrayIcon:
                         self.MF_STRING | (0 if restart_enabled else self.MF_GRAYED),
                         self.CMD_RESTART,
                         "Restart active model",
+                    )
+                if self.on_apply_options is not None and prepared["has_overrides"]:
+                    user32.AppendMenuW(
+                        menu,
+                        self.MF_STRING | (0 if can_apply else self.MF_GRAYED),
+                        self.CMD_APPLY_OPTIONS,
+                        "Apply tray options & restart",
                     )
                 user32.AppendMenuW(
                     menu,
@@ -4374,14 +4505,78 @@ def _format_tray_error(error: Exception) -> str:
     return f"{detail}{suffix}"
 
 
+def default_tray_launch_options() -> dict:
+    return {"context": None, "kv_cache": "auto", "mtp": None}
+
+
+def format_tray_options_summary(tray_options: dict | None) -> str:
+    opts = {**default_tray_launch_options(), **(tray_options or {})}
+    ctx = opts.get("context")
+    kv = opts.get("kv_cache", "auto")
+    mtp = opts.get("mtp")
+    parts: list[str] = []
+    if ctx is not None:
+        parts.append(f"{int(ctx) // 1024}K" if int(ctx) % 1024 == 0 else str(ctx))
+    if kv == "auto" and ctx is not None:
+        parts.append("q8_0 KV" if int(ctx) >= 128_000 else "f16 KV")
+    elif kv == "f16":
+        parts.append("f16 KV")
+    elif kv == "q8_0":
+        parts.append("q8_0 KV")
+    elif kv == "q8_f16":
+        parts.append("K:q8_0/V:f16")
+    elif kv == "default":
+        parts.append("KV: profile default")
+    if mtp is True:
+        parts.append("MTP on")
+    elif mtp is False:
+        parts.append("MTP off")
+    return " · ".join(parts) if parts else "Auto KV (q8_0 >= 128K, f16 < 128K)"
+
+
+def resolve_tray_launch_options(model: dict, profile: dict, tray_options: dict | None) -> dict:
+    """Resolve tray launch overrides, defaulting to q8_0 KV cache at 128K+ and f16 below when overriding."""
+    opts = {**default_tray_launch_options(), **(tray_options or {})}
+    custom: dict = {}
+    ctx_override = opts.get("context")
+    effective_ctx = int(profile.get("context", model["context"]))
+    if ctx_override is not None:
+        effective_ctx = int(ctx_override)
+        custom["context"] = effective_ctx
+    kv_mode = opts.get("kv_cache", "auto")
+    if kv_mode == "auto":
+        if ctx_override is not None:
+            kv_val = "q8_0" if effective_ctx >= 128_000 else "f16"
+            custom["cache_type_k"] = kv_val
+            custom["cache_type_v"] = kv_val
+    elif kv_mode == "f16":
+        custom["cache_type_k"] = "f16"
+        custom["cache_type_v"] = "f16"
+    elif kv_mode == "q8_0":
+        custom["cache_type_k"] = "q8_0"
+        custom["cache_type_v"] = "q8_0"
+    elif kv_mode == "q8_f16":
+        custom["cache_type_k"] = "q8_0"
+        custom["cache_type_v"] = "f16"
+    mtp_override = opts.get("mtp")
+    if mtp_override is not None and model.get("mtp_supported"):
+        custom["mtp"] = bool(mtp_override)
+    return custom
+
+
 def summarize_tray_launch(status: dict | None) -> str:
-    """Format a concise tray balloon summary showing active port, context, and MTP state."""
-    current = (status or {}).get("current") or {}
+    """Format a concise tray balloon summary showing active port, context, KV cache, and MTP state."""
+    current = (status or {}).get("current") or (status or {})
     name = str(current.get("name") or "Model server").strip()
     resolved = current.get("resolved_options") or {}
     parts = [f"port {current['port']}"] if current.get("port") else []
     if resolved.get("context"):
         parts.append(f"{int(resolved['context'])} ctx")
+    perf = resolved.get("performance") or {}
+    ck = perf.get("cache_type_k")
+    cv = perf.get("cache_type_v")
+    if ck and cv:
+        parts.append(f"{ck} KV" if ck == cv else f"K:{ck}/V:{cv}")
     if "mtp" in resolved:
         parts.append("MTP on" if resolved.get("mtp") else "MTP off")
     detail = " · ".join(parts)
@@ -4415,6 +4610,7 @@ def build_tray_handlers(
     notify=None,
     copy_text=copy_text_to_clipboard,
     open_path=None,
+    get_launch_options=None,
 ) -> dict:
     """Build Windows tray callbacks that emit balloon notifications on errors and ready state."""
     def emit(title: str, message: str, *, error: bool = False) -> None:
@@ -4439,14 +4635,36 @@ def build_tray_handlers(
             emit("Model restarted", summarize_tray_launch(status))
 
     def launch_from_tray(profile_id: str) -> None:
-        LOGGER.info("Launch requested from Windows tray: profile=%s", profile_id)
+        tray_opts = get_launch_options() if get_launch_options is not None else default_tray_launch_options()
+        LOGGER.info("Launch requested from Windows tray: profile=%s tray_options=%r", profile_id, tray_opts)
         try:
-            status = manager.launch(profile_id)
+            model, profile = manager.registry.resolve(profile_id)
+            custom_options = resolve_tray_launch_options(model, profile, tray_opts)
+            status = manager.launch(profile_id, custom_options or None)
         except Exception as error:
             LOGGER.exception("Unable to launch profile from Windows tray: %s", profile_id)
             emit("Launch failed", _format_tray_error(error), error=True)
         else:
             emit("Model ready", summarize_tray_launch(status))
+
+    def apply_options_from_tray() -> None:
+        tray_opts = get_launch_options() if get_launch_options is not None else default_tray_launch_options()
+        LOGGER.info("Apply tray options requested: tray_options=%r", tray_opts)
+        try:
+            current = manager.status()
+            if current.get("status") != "running":
+                raise RuntimeError("No model is running")
+            profile_id = str(current.get("id") or "")
+            if current.get("external") or not profile_id:
+                raise RuntimeError("Cannot apply options to an externally launched llama-server; stop it and launch a Launchpad profile instead")
+            model, profile = manager.registry.resolve(profile_id)
+            custom_options = resolve_tray_launch_options(model, profile, tray_opts)
+            status = manager.restart_current(options_override=custom_options)
+        except Exception as error:
+            LOGGER.exception("Unable to apply tray options to active model")
+            emit("Apply options failed", _format_tray_error(error), error=True)
+        else:
+            emit("Model restarted", summarize_tray_launch(status))
 
     def copy_from_tray(text: str) -> None:
         if not copy_text(text):
@@ -4481,6 +4699,7 @@ def build_tray_handlers(
         "stop": stop_from_tray,
         "restart": restart_from_tray,
         "launch": launch_from_tray,
+        "apply_options": apply_options_from_tray,
         "copy": copy_from_tray,
         "service": service_action_from_tray,
         "open_opencode": open_opencode,
@@ -4548,6 +4767,7 @@ def run() -> None:
             config,
             server,
             notify=lambda title, msg, error=False: tray.show_notification(title, msg, error=error) if tray is not None else False,
+            get_launch_options=lambda: tray.get_launch_options() if tray is not None else default_tray_launch_options(),
         )
         stop_from_tray = tray_handlers["stop"]
         restart_from_tray = tray_handlers["restart"]
@@ -4584,6 +4804,7 @@ def run() -> None:
             on_copy_text=tray_handlers["copy"],
             on_service_action=tray_handlers["service"],
             on_open_opencode=tray_handlers["open_opencode"],
+            on_apply_options=tray_handlers["apply_options"],
         )
         tray.start()
     PID_PATH.write_text(str(os.getpid()), encoding="ascii")

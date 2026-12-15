@@ -74,11 +74,12 @@ Selecting a `.gguf` automatically inspects its GGUF header and file size against
 
 Right-clicking the Launchpad tray icon provides:
 
+- **Launch options** submenu to override **Context** (`32K`–`256K`), **KV cache** (`Auto`: `q8_0` at `128K+` and `f16` below, `f16`, `q8_0`, or mixed `K q8_0 / V f16`), and **MTP draft head** (`Off` / `On`) for the next launch or **Apply & restart active model**
 - **Launch model** submenu grouped by model and profile, **Restart active model**, and **Stop server**
 - Active API helpers: **Open API endpoint** (`/v1/models`), **Copy API URL** (`/v1`), and **Copy model alias**
 - **Connected services** submenu with fast parallel status checks plus Open / Start / Stop / Restart (preserving Launchpad's managed-service ownership and Llama Mayhem rules)
 - Optional **Open OpenCode** shortcut when an OpenCode executable is configured
-- Windows taskbar balloon notifications showing loaded profile readiness (port, context window, and MTP state) and surfacing tray launch, stop, restart, service, or clipboard errors instead of only writing to the log
+- Windows taskbar balloon notifications showing loaded profile readiness (port, context window, KV cache, and MTP state) and surfacing tray launch, stop, restart, service, or clipboard errors instead of only writing to the log
 
 In **Launcher Settings**, you can enable **OpenCode Sync** (`opencode_sync`) to keep OpenCode's `launchpad` provider and active `launchpad/current` context window synced as models are added or launched, updating `provider.launchpad` cleanly even in commented `.jsonc` files with trailing commas.
 
