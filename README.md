@@ -34,23 +34,52 @@ Requirements:
 - Python 3.11 or newer on `PATH`
 - A recent llama.cpp build containing `llama-server.exe`
 
-Right-click `start-launchpad.ps1`, choose **Run with PowerShell**, and complete the first-run window. Choose the folder containing `llama-server.exe`; setup asks that binary for its available compute devices and lets you use automatic selection, a reported accelerator, or CPU-only mode. You can also enter an optional username and password for LAN access.
+Right-click `start-launchpad.ps1`, choose **Run with PowerShell**, and complete the 3-step first-run wizard:
+
+1. **Runtime & GPUs:** Point Launchpad at the folder containing `llama-server.exe` (with direct download links for official `llama.cpp` releases and the optional PrismML ternary fork) and inspect available compute devices.
+2. **Quant & Model Guide:** Review detected GPU VRAM and system RAM, starter quant picks (for example Q4_K_M / UD-Q4_K_XL vs MoE RAM offload vs ternary), and Hugging Face GGUF / companion-file links.
+3. **OpenCode & Security:** Optionally enable automatic OpenCode provider sync and/or configure LAN HTTP Basic credentials.
 
 The first run creates `config.json` and an empty `models.json`. Both are deliberately ignored by Git. The browser interface is available at `http://127.0.0.1:8766/` on the host machine.
 
-You can also configure it without the window:
+You can also inspect your hardware advisor or configure without the window:
 
 ```powershell
+python setup.py --recommend-quants
 python setup.py --llama-server "C:\llama.cpp\build\bin" --device auto
 ```
 
 Or copy `config.example.json` to `config.json` and edit it manually. The path must point to an existing `llama-server.exe`.
 
+## Hardware Quant Advisor & Getting Models
+
+Click **Setup & Quant Guide** in the main toolbar (or run `python setup.py --recommend-quants`) anytime to:
+
+- Detect CPU, GPU VRAM, system RAM, and `llama-server` capabilities (`--load-mode`, `--ple`, `draft-mtp`).
+- Estimate model + KV cache fit across quantization tiers (`Q8_0` down through `IQ3_XXS`, `IQ2_S`, and PrismML `PTQ1_0`) for dense models or small-active MoEs.
+- Open verified upstream sources for `llama.cpp`, the PrismML fork, Hugging Face GGUFs, and Qwen 4 GSQ-RCO shards, with a checklist for main shards (`-00001-of-0000N.gguf`), optional vision projectors (`mmproj-*.gguf`), and separate N-gram `--ple` shards.
+
 ## Adding models
 
 Open **Add model** and choose an existing GGUF. When Launchpad is opened on its host Windows computer, the Browse buttons open a native file picker; remote LAN clients can still paste paths but cannot open a dialog on the host.
 
-Choosing a model GGUF fills a readable model name and inferred family from the filename while preserving later manual edits. If the filename matches the bundled preset library, the form labels each profile value as **From preset**, **Your value**, **Fallback**, or **Ignored** so it is clear what importing creator profiles will replace. Turning preset import off marks the full profile as manual.
+Selecting a `.gguf` automatically inspects its GGUF header and file size against your system memory:
+
+- **System Fit & GGUF Inspect** reports combined shard sizes, detected architecture/native context, whether an MTP draft head was detected, and whether missing split shards need a separate `--ple` N-gram file attached.
+- **llama.cpp builds (`server.builds`):** Register optional alternate binaries (such as PrismML's ternary fork) under `server.builds` in `config.json`, then pick builds per model in Add Model or directly on model cards.
+- **Modern `llama.cpp` support:** Launchpad uses `--load-mode none` on v1.0+ builds that removed `--no-mmap`, passes `--ple` for separate N-gram shards, and exposes an inline **MTP (`draft-mtp`)** toggle on supported models.
+- Choosing a model GGUF fills a readable model name and inferred family from the filename while preserving later manual edits. Matching `preset-library.json` entries label each profile value as **From preset**, **Your value**, **Fallback**, or **Ignored**.
+
+## Windows Tray & Optional OpenCode Sync
+
+Right-clicking the Launchpad tray icon provides:
+
+- **Launch model** submenu grouped by model and profile, **Restart active model**, and **Stop server**
+- Active API helpers: **Open API endpoint** (`/v1/models`), **Copy API URL** (`/v1`), and **Copy model alias**
+- **Connected services** submenu with fast parallel status checks plus Open / Start / Stop / Restart (preserving Launchpad's managed-service ownership and Llama Mayhem rules)
+- Optional **Open OpenCode** shortcut when an OpenCode executable is configured
+
+In **Launcher Settings**, you can enable **OpenCode Sync** (`opencode_sync`) to keep OpenCode's `launchpad` provider and active `launchpad/current` context window synced as models are added or launched (while leaving user-commented `.jsonc` files untouched).
 
 ## LAN access and security
 
@@ -71,7 +100,7 @@ Place the printed value in `authentication.password_hash`, set a username, and s
 - `config.json`: bind addresses, allowed networks, authentication, llama-server executable and launch defaults.
 - `models.json`: generated local models and launch profiles. It starts empty and is ignored by Git so model paths remain local.
 - `preset-library.json`: source-linked recommended profiles matched from model filenames.
-- `settings.json`: optional OpenWebUI, OpenTerminal, LibreChat, Vane, and Llama Mayhem preferences. Integrations and unsafe process control default off; the file is created only when settings are saved.
+- `settings.json`: optional OpenWebUI, OpenTerminal, LibreChat, Vane, OpenCode Sync, and Llama Mayhem preferences. Integrations and unsafe process control default off; the file is created only when settings are saved.
 
 Set `OPENWEBUI_ROOT` or `LIBRECHAT_ROOT` if you want the optional local service controls to use installations outside their default sibling folders. Set `LAUNCHPAD_PYTHON` if `python.exe` is not on `PATH`.
 

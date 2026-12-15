@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-07-16",
+  "updated_at": "2026-12-15",
   "policy": {
     "provenance": "creator-model-card-or-creator-reference-inference-only",
     "context_is_separate": true,
@@ -54,6 +54,58 @@
           "mode": "Instruct / Reasoning Tasks",
           "reasoning": "off",
           "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 32768}
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen 4 35B A3B",
+      "patterns": ["qwen4[._-]?35b[._-]?a3b"],
+      "source": {
+        "publisher": "Qwen",
+        "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+        "checked_at": "2026-12-08"
+      },
+      "profiles": [
+        {
+          "name": "Thinking",
+          "mode": "Thinking / General and Coding",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 32768}
+        },
+        {
+          "name": "Instruct",
+          "mode": "Instruct / Non-Thinking",
+          "reasoning": "off",
+          "sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 32768}
+        }
+      ]
+    },
+    {
+      "id": "qwen38-27b",
+      "name": "Qwen 3.8 27B",
+      "patterns": ["qwen3[._-]?8[._-]?27b(?![._-]?dspine)"],
+      "source": {
+        "publisher": "Qwen",
+        "url": "https://huggingface.co/Qwen/Qwen3.8-27B",
+        "checked_at": "2026-11-15"
+      },
+      "profiles": [
+        {
+          "name": "Thinking",
+          "mode": "Thinking / General and Coding",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 32768}
+        },
+        {
+          "name": "Instruct",
+          "mode": "Instruct / Non-Thinking",
+          "reasoning": "off",
+          "sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0},
           "generation": {"n_predict": 32768}
         }
       ]
@@ -1144,6 +1196,32 @@
           "mode": "Instruct / General",
           "reasoning": "off",
           "sampling": {"temperature": 0.6, "top_p": 0.95}
+        }
+      ]
+    },
+    {
+      "id": "ternary-bonsai-2-27b",
+      "name": "Ternary Bonsai 2 27B (Qwen 3.8 27B)",
+      "patterns": ["ternary[._-]?bonsai[._-]?2[._-]?27b"],
+      "source": {
+        "publisher": "PrismML",
+        "url": "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf",
+        "checked_at": "2026-11-15"
+      },
+      "profiles": [
+        {
+          "name": "Thinking",
+          "mode": "Thinking / General and Coding",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16384}
+        },
+        {
+          "name": "Instruct",
+          "mode": "Instruct / Non-Thinking",
+          "reasoning": "off",
+          "sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16384}
         }
       ]
     }

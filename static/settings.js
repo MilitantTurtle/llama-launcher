@@ -43,6 +43,9 @@ async function initializeSettings() {
     el("settings-vane").value = settings.vane_url;
     el("settings-llama-server").value = settings.llama_server_executable;
     el("settings-llama-mayhem").checked = settings.llama_mayhem;
+    el("settings-opencode-sync").checked = Boolean(settings.opencode_sync);
+    el("settings-opencode-config").value = settings.opencode_config_path || "";
+    el("settings-opencode-app").value = settings.opencode_app_path || "";
     initialLlamaMayhem = settings.llama_mayhem;
     el("settings-file").textContent = settings.settings_file;
     updatePreview("settings-openwebui-preview", settings.openwebui_url);
@@ -84,6 +87,9 @@ el("settings-form").addEventListener("submit", async (event) => {
         vane_url: el("settings-vane").value.trim(),
         llama_server_executable: el("settings-llama-server").value.trim(),
         llama_mayhem: llamaMayhem,
+        opencode_sync: el("settings-opencode-sync").checked,
+        opencode_config_path: el("settings-opencode-config").value.trim(),
+        opencode_app_path: el("settings-opencode-app").value.trim(),
       }),
     });
     el("settings-openwebui-enabled").checked = settings.openwebui_enabled;
@@ -96,6 +102,9 @@ el("settings-form").addEventListener("submit", async (event) => {
     el("settings-vane").value = settings.vane_url;
     el("settings-llama-server").value = settings.llama_server_executable;
     el("settings-llama-mayhem").checked = settings.llama_mayhem;
+    el("settings-opencode-sync").checked = Boolean(settings.opencode_sync);
+    el("settings-opencode-config").value = settings.opencode_config_path || "";
+    el("settings-opencode-app").value = settings.opencode_app_path || "";
     initialLlamaMayhem = settings.llama_mayhem;
     el("settings-file").textContent = settings.settings_file;
     updatePreview("settings-openwebui-preview", settings.openwebui_url);

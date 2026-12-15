@@ -4,8 +4,10 @@ import base64
 import ipaddress
 import json
 from pathlib import Path
+import struct
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from urllib.error import HTTPError
@@ -528,6 +530,282 @@ class AuthenticationHTTPTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+
+def _write_synthetic_gguf(
+    path: Path,
+    *,
+    architecture: str = "qwen3moe",
+    context_length: int = 262144,
+    split_count: int = 2,
+    nextn_layers: int = 1,
+    ple_layers: int = 1,
+) -> None:
+    def kv_str(key: str, val: str) -> bytes:
+        kb = key.encode("utf-8")
+        vb = val.encode("utf-8")
+        return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
+
+    def kv_u32(key: str, val: int) -> bytes:
+        kb = key.encode("utf-8")
+        return struct.pack("<Q", len(kb)) + kb + struct.pack("<II", 4, val)
+
+    entries = [
+        kv_str("general.architecture", architecture),
+        kv_u32(f"{architecture}.context_length", context_length),
+        kv_u32("split.count", split_count),
+        kv_u32(f"{architecture}.nextn_predict_layers", nextn_layers),
+        kv_u32(f"{architecture}.ple.layers", ple_layers),
+    ]
+    with path.open("wb") as handle:
+        handle.write(b"GGUF")
+        handle.write(struct.pack("<IQQ", 3, 0, len(entries)))
+        for entry in entries:
+            handle.write(entry)
+
+
+class PresetAndRuntimeFeatureTests(unittest.TestCase):
+    def test_bundled_preset_library_includes_qwen4_qwen38_and_ternary_bonsai(self) -> None:
+        library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+        ids = {entry["id"] for entry in library.entries}
+        self.assertGreaterEqual(len(library.entries), 57)
+        self.assertTrue({"qwen4-35b-a3b", "qwen38-27b", "ternary-bonsai-2-27b"}.issubset(ids))
+        self.assertEqual(library.match("C:/models/Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf")["id"], "qwen4-35b-a3b")
+        self.assertEqual(library.match("C:/models/Qwen3.8-27B-Q4_K_M.gguf")["id"], "qwen38-27b")
+        self.assertEqual(library.match("C:/models/Ternary-Bonsai-2-27B-PTQ1_0.gguf")["id"], "ternary-bonsai-2-27b")
+
+    def test_no_mmap_args_adapts_to_llama_cpp_v1_load_mode(self) -> None:
+        with mock.patch.object(app, "server_help_text", return_value="--load-mode <mode>  default: mmap"):
+            self.assertEqual(app.no_mmap_args("llama-server.exe"), ["--load-mode", "none"])
+        with mock.patch.object(app, "server_help_text", return_value="--no-mmap  disable mmap"):
+            self.assertEqual(app.no_mmap_args("llama-server.exe"), ["--no-mmap"])
+
+    def test_server_builds_ple_and_mtp_command_generation_and_build_switching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_exe = root / "stock" / "llama-server.exe"
+            prism_exe = root / "prism" / "llama-server.exe"
+            default_exe.parent.mkdir()
+            prism_exe.parent.mkdir()
+            default_exe.write_text("", encoding="utf-8")
+            prism_exe.write_text("", encoding="utf-8")
+
+            model_file = root / "Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf"
+            ple_file = root / "Qwen4-35B-A3B-ngram-BF16.gguf"
+            model_file.write_bytes(b"GGUF")
+            ple_file.write_bytes(b"GGUF")
+
+            models_path = root / "models.json"
+            models_path.write_text(json.dumps({"version": 1, "models": []}), encoding="utf-8")
+            preset_lib = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+            registry = app.ModelRegistry(models_path, preset_lib)
+            created = registry.add_model({
+                "name": "Qwen 4 35B A3B GSQ",
+                "family": "Qwen 4",
+                "model_path": str(model_file),
+                "ple_path": str(ple_file),
+                "quant": "IQ3_XXS",
+                "mtp_supported": True,
+                "defaults": {
+                    "context": 65536,
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "min_p": 0.0,
+                    "presence_penalty": 0.0,
+                    "repeat_penalty": 1.0,
+                },
+            })
+            profile_id = created["id"]
+            self.assertEqual(created["ple"], ple_file.name)
+            self.assertTrue(created["mtp_supported"])
+
+            config = first_run.build_config(default_exe, prismml_executable=prism_exe)
+            config["_server_builds"] = app.load_server_builds(config["server"].get("builds"))
+            manager = app.LaunchManager.__new__(app.LaunchManager)
+            manager.config = config
+            manager.registry = registry
+
+            with mock.patch.object(app, "server_help_text", return_value="--load-mode"):
+                cmd, resolved, details = manager.build_command(profile_id, {"mtp": True})
+            self.assertEqual(cmd[0], str(default_exe))
+            self.assertIn("--ple", cmd)
+            self.assertEqual(cmd[cmd.index("--ple") + 1], str(ple_file))
+            self.assertIn("--spec-type", cmd)
+            self.assertEqual(cmd[cmd.index("--spec-type") + 1], "draft-mtp")
+            self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "3")
+            self.assertTrue(resolved["mtp"])
+            self.assertEqual(details["server_build"], "default")
+
+            updated = registry.update_model_build(created["model_id"], "prismml")
+            self.assertEqual(updated["server_build"], "prismml")
+            cmd_prism, _, details_prism = manager.build_command(profile_id)
+            self.assertEqual(cmd_prism[0], str(prism_exe))
+            self.assertEqual(details_prism["server_build"], "prismml")
+
+            dense_file = root / "Dense-Model-Q4_K_M.gguf"
+            dense_file.write_bytes(b"GGUF")
+            dense_created = registry.add_model({"name": "Dense Test", "model_path": str(dense_file)})
+            with self.assertRaises(ValueError):
+                manager.build_command(dense_created["id"], {"mtp": True})
+
+
+class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
+    def test_recommend_quants_and_gguf_inspection(self) -> None:
+        rec = app.recommend_quants_for_system(
+            8192,
+            32768,
+            params_b=35.0,
+            active_params_b=3.0,
+            context_tokens=65536,
+        )
+        self.assertIn("8 GB VRAM", rec["tier"])
+        self.assertIsNotNone(rec["best_pick"])
+        self.assertEqual(rec["best_pick"]["placement"], "moe_offload")
+        self.assertTrue(any(p["quant"].startswith("PTQ1_0") for p in rec["evaluations"]))
+
+        with mock.patch.object(first_run, "detect_nvidia_vram_mib", return_value=(8192, ["RTX 3060 Ti (8.0 GiB)"])), mock.patch.object(
+            first_run, "detect_system_memory_mib", return_value=32768
+        ):
+            report = first_run.quant_recommendation_report()
+            self.assertIn("8 GiB VRAM", report["tier"])
+            self.assertIn("llama_cpp_releases", report["links"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard1 = root / "Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf"
+            ple = root / "Qwen4-35B-A3B-ngram-BF16.gguf"
+            _write_synthetic_gguf(shard1)
+            ple.write_bytes(b"GGUF")
+
+            hw = {"vram_total_mib": 8192, "ram_total_mib": 32768}
+            info_no_ple = app.inspect_gguf_target(str(shard1), hardware=hw)
+            self.assertEqual(info_no_ple["architecture"], "qwen3moe")
+            self.assertEqual(info_no_ple["context_length"], 262144)
+            self.assertTrue(info_no_ple["has_mtp"])
+            self.assertEqual(info_no_ple["missing_shards"], ["Qwen4-35B-A3B-IQ3_XXS-00002-of-00002.gguf"])
+            self.assertTrue(info_no_ple["needs_ple"])
+
+            info_with_ple = app.inspect_gguf_target(str(shard1), ple_path=str(ple), hardware=hw)
+            self.assertFalse(info_with_ple["needs_ple"])
+            self.assertEqual(info_with_ple["ple_bytes"], 4)
+
+    def test_advisor_and_inspect_gguf_http_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_file = Path(tmp) / "Test-8B-Q4_K_M.gguf"
+            _write_synthetic_gguf(model_file, architecture="qwen3", context_length=32768, split_count=1, nextn_layers=0, ple_layers=0)
+            config = {
+                "_networks": [ipaddress.ip_network("127.0.0.0/8")],
+                "authentication": {"enabled": False},
+                "server": {"executable": "C:/missing/llama-server.exe", "port": 8000},
+            }
+            server = app.LauncherHTTPServer(("127.0.0.1", 0), app.RequestHandler, config, None, None, "token")
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                with mock.patch.object(
+                    app,
+                    "detect_hardware_profile",
+                    return_value={"cpu": "Test CPU", "ram_total_mib": 32768, "ram_avail_mib": 24000, "vram_total_mib": 8192, "vram_free_mib": 7800, "gpus": [], "devices": [], "runtime": {}},
+                ):
+                    with urlopen(f"{base}/api/advisor?params_b=35&active_params_b=3&context=65536", timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read())
+                        self.assertEqual(body["hardware"]["cpu"], "Test CPU")
+                        self.assertEqual(body["recommendations"]["best_pick"]["placement"], "moe_offload")
+                        self.assertIn("runtimes", body["guide"])
+                with mock.patch.object(app, "system_resources", return_value={"ram": {"total_mib": 32768, "used_mib": 8000}, "vram": {"total_mib": 8192, "used_mib": 400}}):
+                    from urllib.parse import quote
+                    with urlopen(f"{base}/api/inspect-gguf?model_path={quote(str(model_file))}", timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        info = json.loads(resp.read())
+                        self.assertEqual(info["architecture"], "qwen3")
+                        self.assertEqual(info["fit_status"], "full_gpu")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    def test_opencode_sync_tracks_active_or_max_context_and_respects_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            oc_path = Path(tmp) / "opencode.json"
+            oc_path.write_text(json.dumps({"model": "launchpad/current", "provider": {"other": {"name": "Keep"}}}), encoding="utf-8")
+            models = [
+                {"name": "Small 9B", "alias": "small-9b", "context": 32000},
+                {"name": "Qwen 4 35B", "alias": "qwen-4-35b", "context": 65536},
+            ]
+            opencode = {"sync": True, "config_path": oc_path, "app": ""}
+
+            self.assertTrue(app.sync_opencode_config(opencode, models, 8000))
+            written = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertIn("other", written["provider"])
+            self.assertEqual(written["provider"]["launchpad"]["models"]["current"]["limit"], {"context": 65536, "output": 32768})
+
+            self.assertTrue(app.sync_opencode_config(opencode, models, 8000, active_context=16384))
+            written2 = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertEqual(written2["provider"]["launchpad"]["models"]["current"]["limit"], {"context": 16384, "output": 8192})
+            self.assertTrue(oc_path.with_name("opencode.json.launchpad-original").is_file())
+
+            jsonc_path = Path(tmp) / "opencode.jsonc"
+            raw_jsonc = "// User comment\n{\"provider\": {}}\n"
+            jsonc_path.write_text(raw_jsonc, encoding="utf-8")
+            self.assertFalse(app.sync_opencode_config({"sync": True, "config_path": jsonc_path, "app": ""}, models, 8000))
+            self.assertEqual(jsonc_path.read_text(encoding="utf-8"), raw_jsonc)
+
+    def test_tray_menu_prepares_models_active_actions_and_services(self) -> None:
+        launched = []
+        restarted = []
+        copied = []
+        service_calls = []
+        tray = app.WindowsTrayIcon(
+            "http://127.0.0.1:8766/",
+            Path("unused.ico"),
+            on_stop=lambda: None,
+            on_quit=lambda: None,
+            on_launch=launched.append,
+            on_restart=lambda: restarted.append(True),
+            on_copy_text=copied.append,
+            on_service_action=lambda sid, act: service_calls.append((sid, act)),
+        )
+        prepared = tray._prepare_menu_data({
+            "running": True,
+            "running_profile_id": "q4-think",
+            "running_name": "Qwen 4 — Thinking",
+            "running_alias": "qwen-4-35b",
+            "running_port": 8000,
+            "external": False,
+            "can_stop": True,
+            "models": [{"id": "q4", "name": "Qwen 4", "profiles": [{"id": "q4-think", "name": "Thinking"}]}],
+            "services": [
+                {
+                    "id": "openwebui",
+                    "name": "OpenWebUI",
+                    "live": True,
+                    "open_url": "http://127.0.0.1:8181",
+                    "controllable": True,
+                    "can_start": False,
+                    "can_stop": True,
+                    "can_restart": True,
+                }
+            ],
+        })
+        self.assertTrue(prepared["running"])
+        self.assertEqual(prepared["service_groups"][0]["id"], "openwebui")
+        self.assertTrue(tray._handle_command(app.WindowsTrayIcon.CMD_RESTART))
+        self.assertTrue(tray._handle_command(app.WindowsTrayIcon.CMD_COPY_API_URL))
+        self.assertTrue(tray._handle_command(app.WindowsTrayIcon.CMD_COPY_ALIAS))
+        launch_cmd = prepared["model_groups"][0]["profiles"][0]["cmd_id"]
+        self.assertTrue(tray._handle_command(launch_cmd))
+        stop_svc_cmd = next(a["cmd_id"] for a in prepared["service_groups"][0]["actions"] if a["label"] == "Stop")
+        self.assertTrue(tray._handle_command(stop_svc_cmd))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not (restarted and copied == ["http://127.0.0.1:8000/v1", "qwen-4-35b"] and launched and service_calls):
+            time.sleep(0.02)
+        self.assertEqual(restarted, [True])
+        self.assertEqual(copied, ["http://127.0.0.1:8000/v1", "qwen-4-35b"])
+        self.assertEqual(launched, ["q4-think"])
+        self.assertEqual(service_calls, [("openwebui", "stop")])
 
 
 if __name__ == "__main__":

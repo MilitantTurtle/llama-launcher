@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Launchpad Settings</title>
   <link rel="icon" href="/favicon-launchpad.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=20261215-advisor">
 </head>
 <body>
   <div class="ambient ambient-one"></div>
@@ -104,6 +104,27 @@
         </div>
       </section>
 
+      <section class="settings-page-card">
+        <div class="settings-card-icon">OC</div>
+        <div class="settings-card-copy">
+          <span class="section-label">CODING CLIENT</span>
+          <h2>OpenCode Sync</h2>
+          <p>Optional integration that keeps OpenCode's <code>launchpad</code> provider and active <code>launchpad/current</code> context limit in sync with your registered and loaded models.</p>
+          <label class="settings-service-toggle">
+            <input id="settings-opencode-sync" name="opencode_sync" type="checkbox">
+            <span><strong>Sync Launchpad models to OpenCode</strong><small>Refreshes <code>opencode.json</code> / <code>opencode.jsonc</code> when models change or load (commented JSONC files are left untouched).</small></span>
+          </label>
+          <div class="settings-field-stack">
+            <label>OpenCode config file (optional when sync is off)
+              <input id="settings-opencode-config" name="opencode_config_path" placeholder="C:\Users\You\.config\opencode\opencode.json" autocomplete="off">
+            </label>
+            <label>OpenCode desktop executable for tray shortcut (optional)
+              <input id="settings-opencode-app" name="opencode_app_path" placeholder="C:\Users\You\AppData\Local\OpenCode\OpenCode.exe" autocomplete="off">
+            </label>
+          </div>
+        </div>
+      </section>
+
       <section class="settings-page-card mayhem-card">
         <div class="settings-card-icon mayhem-icon">!</div>
         <div class="settings-card-copy">
@@ -138,6 +159,6 @@
     </form>
   </main>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/settings.js" defer></script>
+  <script src="/settings.js?v=20261215-opencode" defer></script>
 </body>
 </html>

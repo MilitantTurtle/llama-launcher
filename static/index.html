@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Local Model Launchpad</title>
   <link rel="icon" href="/favicon-launchpad.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=20260714">
+  <link rel="stylesheet" href="/styles.css?v=20261215-advisor">
 </head>
 <body>
   <div class="ambient ambient-one"></div>
@@ -140,6 +140,7 @@
       </div>
       <div class="now-actions">
         <a class="button secondary hidden" id="api-link" target="_blank" rel="noreferrer">Open API</a>
+        <button class="button secondary hidden" id="restart-button" type="button">Restart</button>
         <button class="button danger hidden" id="stop-button" type="button">Stop server</button>
       </div>
     </section>
@@ -151,6 +152,7 @@
       </label>
       <div class="toolbar-actions">
         <div class="filter-row" id="filters"></div>
+        <button class="button secondary toolbar-guide-button" id="setup-guide-button" type="button">Setup &amp; Quant Guide</button>
         <button class="button add-model-button" id="add-model-button" type="button">+ Add model</button>
       </div>
     </section>
@@ -260,17 +262,24 @@
           <label class="wide-field">Model GGUF path
             <span class="file-picker-row">
               <input name="model_path" required placeholder="Choose a .gguf file or paste its path">
-              <button class="button secondary file-picker-button" id="browse-model-gguf" type="button" disabled>Browseâ€¦</button>
+              <button class="button secondary file-picker-button" id="browse-model-gguf" type="button" disabled>Browse&hellip;</button>
             </span>
           </label>
           <label class="wide-field">Projector GGUF path (optional)
             <span class="file-picker-row">
               <input name="mmproj_path" placeholder="Choose an optional projector .gguf">
-              <button class="button secondary file-picker-button" id="browse-projector-gguf" type="button" disabled>Browseâ€¦</button>
+              <button class="button secondary file-picker-button" id="browse-projector-gguf" type="button" disabled>Browse&hellip;</button>
+            </span>
+          </label>
+          <label class="wide-field">N-gram / PLE shard GGUF path (optional)
+            <span class="file-picker-row">
+              <input name="ple_path" placeholder="Optional separate per-layer embedding .gguf for --ple (e.g. Qwen 4 GSQ-RCO)">
+              <button class="button secondary file-picker-button" id="browse-ple-gguf" type="button" disabled>Browse&hellip;</button>
             </span>
           </label>
           <label>API alias<input name="alias" maxlength="100" placeholder="Generated from name"></label>
           <label>Quant label<input name="quant" maxlength="60" value="Custom"></label>
+          <label>llama.cpp build<select name="server_build" id="add-model-build"><option value="default">Default (Settings)</option></select></label>
           <label>Profile name<input name="profile_name" maxlength="60" value="Default"></label>
           <label>Reasoning
             <select name="reasoning">
@@ -309,7 +318,9 @@
         <div class="checkbox-grid">
           <label><input name="vision" type="checkbox"> Enable projector for this profile</label>
           <label><input name="no_mmap" type="checkbox"> Disable memory mapping</label>
+          <label><input name="mtp_supported" type="checkbox"> Model has built-in MTP draft head (<code>draft-mtp</code>)</label>
         </div>
+        <section class="fit-preview hidden" id="add-model-fit-preview" aria-live="polite"></section>
         <p class="form-note">Browse is available on the Launchpad computer. Paths must be absolute, existing GGUF files. Additional profiles can be added later in models.json.</p>
         <div class="modal-actions">
           <button class="button secondary" id="add-model-cancel" type="button">Cancel</button>
@@ -318,7 +329,54 @@
       </form>
     </div>
   </div>
+  <div class="modal hidden" id="setup-guide-modal" role="dialog" aria-modal="true" aria-labelledby="setup-guide-title">
+    <div class="modal-card guide-modal-card">
+      <div class="modal-header">
+        <div>
+          <p class="eyebrow">HARDWARE ADVISOR &amp; SOURCING GUIDE</p>
+          <h2 id="setup-guide-title">Setup &amp; Quant Guide</h2>
+          <p>Check what fits your GPU &amp; RAM, compare quantization tiers, and find official downloads.</p>
+        </div>
+        <button class="modal-close" id="setup-guide-close" type="button" aria-label="Close Setup &amp; Quant Guide">&times;</button>
+      </div>
+      <div class="guide-tabs" role="tablist" aria-label="Setup guide sections">
+        <button class="guide-tab active" id="guide-tab-advisor" type="button" role="tab" aria-selected="true" data-guide-tab="advisor">Quant &amp; Hardware Advisor</button>
+        <button class="guide-tab" id="guide-tab-sources" type="button" role="tab" aria-selected="false" data-guide-tab="sources">Where to Get Models &amp; Runtimes</button>
+      </div>
+      <div class="guide-pane" id="guide-pane-advisor">
+        <div class="advisor-hardware-strip" id="advisor-hardware-strip">
+          <div class="loading-card">Detecting CPU, GPU, RAM, and llama-server capabilities&hellip;</div>
+        </div>
+        <div class="advisor-controls">
+          <div class="advisor-presets" aria-label="Quick model size archetypes">
+            <span class="section-label">QUICK MODEL ARCHETYPES</span>
+            <div class="advisor-preset-row">
+              <button class="filter-button advisor-archetype" type="button" data-params="9" data-active="" data-context="32768">8B&ndash;9B Dense</button>
+              <button class="filter-button advisor-archetype" type="button" data-params="35" data-active="3" data-context="65536">Qwen 4 / 3.6 35B-A3B MoE</button>
+              <button class="filter-button advisor-archetype" type="button" data-params="27" data-active="" data-context="32768">27B Dense</button>
+              <button class="filter-button advisor-archetype" type="button" data-params="14" data-active="" data-context="32768">14B Dense</button>
+              <button class="filter-button advisor-archetype" type="button" data-params="4" data-active="" data-context="32768">4B Compact</button>
+            </div>
+          </div>
+          <form class="advisor-calc-grid" id="advisor-calc-form">
+            <label>Total params (B)<input id="advisor-params" type="number" min="0.5" max="1000" step="0.5" value="9"></label>
+            <label>Active params (B, MoE only)<input id="advisor-active" type="number" min="0" max="500" step="0.5" placeholder="Blank for dense"></label>
+            <label>Context target<input id="advisor-context" type="number" min="512" max="1048576" step="1024" value="32768"></label>
+            <div class="advisor-calc-action"><button class="button secondary" type="submit">Recalculate</button></div>
+          </form>
+        </div>
+        <div class="advisor-recommendations" id="advisor-recommendations"></div>
+      </div>
+      <div class="guide-pane hidden" id="guide-pane-sources">
+        <div class="sourcing-guide-body" id="sourcing-guide-body"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="button secondary" id="setup-guide-open-add" type="button">+ Add a model</button>
+        <button class="button" id="setup-guide-done" type="button">Done</button>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=20260714-launchpad" defer></script>
+  <script src="/app.js?v=20261215-advisor" defer></script>
 </body>
 </html>

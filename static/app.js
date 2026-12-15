@@ -11,6 +11,7 @@ const state = {
   selectedProfiles: {},
   profileOptions: {},
   profileVision: {},
+  profileMtp: {},
   profileGeneration: {},
   performanceDefaults: {},
   performanceOptions: {},
@@ -21,6 +22,7 @@ const state = {
   vaneEnabled: true,
   resources: {},
   localFilePicker: false,
+  serverBuilds: [],
 };
 
 const el = (id) => document.getElementById(id);
@@ -32,6 +34,54 @@ let currentGroupModel = null;
 let currentPresetMatch = null;
 let currentPresetMatchKey = "";
 let addModelIdentityAutofill = {name: "", family: ""};
+let addModelBuildAutofill = "default";
+let addModelMtpAutofill = false;
+let currentGuideTab = "advisor";
+// Quant types only PrismML's llama.cpp fork can load (stock llama.cpp rejects them).
+const PRISM_ONLY_QUANT = /(?:^|[-_.])(?:PTQ1_0|PQ2_0)(?:[-_.]|\.gguf$|$)/i;
+
+function serverBuildLabel(buildId) {
+  const build = state.serverBuilds.find((item) => item.id === buildId);
+  return build ? build.label : buildId;
+}
+
+function fillServerBuildSelect(select, selectedId) {
+  const builds = state.serverBuilds.length ? state.serverBuilds : [{id: "default", label: "Default (Settings)", available: true}];
+  select.replaceChildren(...builds.map((build) => {
+    const option = document.createElement("option");
+    option.value = build.id;
+    option.textContent = build.available ? build.label : `${build.label} (missing)`;
+    if (build.note) option.title = build.note;
+    return option;
+  }));
+  select.value = builds.some((build) => build.id === selectedId) ? selectedId : "default";
+}
+
+function suggestServerBuild(path) {
+  const select = el("add-model-build");
+  const filename = path.split(/[\\/]/).pop() || "";
+  const prism = state.serverBuilds.find((build) => build.id === "prismml");
+  const suggestion = prism && PRISM_ONLY_QUANT.test(filename) ? prism.id : "default";
+  if (select.value === addModelBuildAutofill) {
+    select.value = suggestion;
+    addModelBuildAutofill = suggestion;
+  }
+}
+
+async function changeModelBuild(model, buildId) {
+  try {
+    const result = await request("/api/models/build", {
+      method: "POST",
+      body: JSON.stringify({id: model.id, server_build: buildId}),
+    });
+    state.catalog = result.catalog;
+    renderCatalog();
+    toast(`${model.name} now launches with ${serverBuildLabel(buildId)}`);
+  } catch (error) {
+    toast(error.message, true);
+    renderCatalog();
+  }
+}
 
 const OPTION_FIELDS = [
   { name: "context", label: "Context", integer: true, min: 512, max: 1010000, step: 1 },
@@ -195,16 +245,25 @@ function visionFor(profile, reset = false) {
   return state.profileVision[profile.id];
 }
 
+function mtpFor(profile, reset = false) {
+  if (reset || !(profile.id in state.profileMtp)) {
+    state.profileMtp[profile.id] = Boolean(profile.mtp);
+  }
+  return state.profileMtp[profile.id];
+}
+
 function optionsDifferFromPreset(profile) {
   const values = presetOptions(profile);
   return generationDiffersFromPreset(profile)
     || visionFor(profile) !== Boolean(profile.vision)
+    || (Boolean(profile.mtp_supported) && mtpFor(profile) !== Boolean(profile.mtp))
     || OPTION_FIELDS.some(({ name }) => Number(values[name]) !== Number(profile.recommended[name]));
 }
 
 function parsedOptions(profile, controls) {
   const values = presetOptions(profile);
   const options = { vision: visionFor(profile) };
+  if (profile.mtp_supported) options.mtp = mtpFor(profile);
   for (const field of OPTION_FIELDS) {
     const input = controls.querySelector(`[name="${field.name}"]`);
     if (!input.reportValidity()) return null;
@@ -315,7 +374,9 @@ function modelsFromCatalog() {
         family: familyFor(profile),
         quant: profile.quant,
         projector: profile.projector,
+        ple: profile.ple,
         source: profile.source,
+        serverBuild: profile.server_build || "default",
         profiles: [],
       });
     }
@@ -340,7 +401,20 @@ function renderCatalog() {
   const visible = modelsFromCatalog().filter(modelMatches);
   const root = el("catalog");
   if (!visible.length) {
-    root.innerHTML = '<div class="empty-card">No model matches that filter.</div>';
+    if (!state.catalog.length) {
+      root.innerHTML = `
+        <div class="empty-card">
+          <p>No models registered yet. Check what fits your hardware or add a GGUF model to get started.</p>
+          <div class="empty-actions">
+            <button class="button secondary" type="button" id="empty-guide-button">Setup &amp; Quant Guide</button>
+            <button class="button" type="button" id="empty-add-button">+ Add a model</button>
+          </div>
+        </div>`;
+      root.querySelector("#empty-guide-button")?.addEventListener("click", openSetupGuide);
+      root.querySelector("#empty-add-button")?.addEventListener("click", openAddModel);
+    } else {
+      root.innerHTML = '<div class="empty-card">No model matches that filter.</div>';
+    }
     return;
   }
 
@@ -388,6 +462,8 @@ function modelCard(model) {
       </span>
     </span>
     <span class="model-summary-meta">
+      ${model.serverBuild !== "default" ? `<span class="badge build-badge" title="${escapeHtml(serverBuildLabel(model.serverBuild))}">${escapeHtml(model.serverBuild.toUpperCase())}</span>` : ""}
+      ${model.ple ? '<span class="badge ple-badge" title="Separate N-gram / PLE shard attached">PLE</span>' : ""}
       ${model.source === "user" ? '<span class="badge user-badge">USER</span>' : ""}
       ${model.profiles.some((profile) => profile.vision) ? '<span class="badge vision">VISION</span>' : ""}
       <span class="expand-caret" aria-hidden="true">⌄</span>
@@ -426,6 +502,7 @@ function modelCard(model) {
       state.selectedProfiles[model.id] = profile.id;
       presetOptions(profile, true);
       visionFor(profile, true);
+      mtpFor(profile, true);
       generationFor(profile, true);
       performanceFor(profile, true);
       renderCatalog();
@@ -457,6 +534,34 @@ function modelCard(model) {
     renderCatalog();
   });
   projectorControl.appendChild(visionSwitch);
+
+  let mtpControl = null;
+  if (selected.mtp_supported) {
+    mtpControl = document.createElement("div");
+    mtpControl.className = `projector-control mtp-control${mtpFor(selected) ? " enabled" : ""}`;
+    mtpControl.innerHTML = `
+      <div class="projector-copy">
+        <span class="section-label">SPECULATIVE DECODING</span>
+        <strong title="Uses the model's built-in multi-token-prediction head to draft tokens. Needs a little extra VRAM.">MTP draft head (--spec-type draft-mtp)</strong>
+      </div>`;
+    const mtpSwitch = document.createElement("label");
+    mtpSwitch.className = "vision-switch";
+    const mtpInput = document.createElement("input");
+    mtpInput.type = "checkbox";
+    mtpInput.checked = mtpFor(selected);
+    mtpInput.disabled = running;
+    mtpInput.setAttribute("aria-label", "Enable MTP speculative decoding");
+    const mtpTrack = document.createElement("span");
+    mtpTrack.className = "switch-track";
+    const mtpLabel = document.createElement("em");
+    mtpLabel.textContent = mtpInput.checked ? "MTP on" : "MTP off";
+    mtpSwitch.append(mtpInput, mtpTrack, mtpLabel);
+    mtpInput.addEventListener("change", () => {
+      state.profileMtp[selected.id] = mtpInput.checked;
+      renderCatalog();
+    });
+    mtpControl.appendChild(mtpSwitch);
+  }
 
   const values = presetOptions(selected);
   const settings = document.createElement("div");
@@ -703,7 +808,7 @@ function modelCard(model) {
     <div>
       <span class="section-label">SELECTED PROFILE</span>
       <strong>${escapeHtml(selected.name.split(/\s+[\u2014-]\s+/).at(-1))}</strong>
-      <small>${visionFor(selected) ? "Image input enabled" : "Text only"} · ${escapeHtml(selected.mode)}</small>
+      <small>${visionFor(selected) ? "Image input enabled" : "Text only"}${selected.mtp_supported && mtpFor(selected) ? " · MTP on" : ""} · ${escapeHtml(selected.mode)}</small>
     </div>`;
 
   const actions = document.createElement("div");
@@ -715,6 +820,16 @@ function modelCard(model) {
   groupModelButton.disabled = running;
   groupModelButton.addEventListener("click", () => openGroupModel(model));
   actions.appendChild(groupModelButton);
+  if (state.serverBuilds.length > 1 || model.serverBuild !== "default") {
+    const buildSelect = document.createElement("select");
+    buildSelect.className = "build-select";
+    buildSelect.setAttribute("aria-label", `${model.name} llama.cpp build`);
+    buildSelect.title = "llama.cpp build used to launch this model";
+    fillServerBuildSelect(buildSelect, model.serverBuild);
+    buildSelect.disabled = running;
+    buildSelect.addEventListener("change", () => changeModelBuild(model, buildSelect.value));
+    actions.appendChild(buildSelect);
+  }
   const removeModelButton = document.createElement("button");
   removeModelButton.type = "button";
   removeModelButton.className = "button secondary launch-button remove-model-button";
@@ -743,6 +858,7 @@ function modelCard(model) {
       label: selected.name.split(/\s+[\u2014-]\s+/).at(-1),
       settings: {
         vision: launchOptions.vision,
+        ...(selected.mtp_supported ? { mtp: launchOptions.mtp } : {}),
         context: launchOptions.context,
         sampling,
         generation,
@@ -779,7 +895,7 @@ function modelCard(model) {
   const stateLabel = document.createElement("span");
   stateLabel.className = `state-label${active ? " live" : ""}`;
   stateLabel.textContent = active ? "● Live" : "Ready";
-  panel.append(toggles, projectorControl, settings, generationPanel, performancePanel, selection, stateLabel);
+  panel.append(toggles, projectorControl, ...(mtpControl ? [mtpControl] : []), settings, generationPanel, performancePanel, selection, stateLabel);
   card.appendChild(panel);
   return card;
 }
@@ -794,6 +910,7 @@ function renderStatus(renderCards = true) {
   const running = state.status.status === "running";
   const apiPort = Number(state.status.external ? (state.status.port || 0) : (state.status.port || state.modelPort));
   el("now-panel").classList.toggle("running", running);
+  el("restart-button").classList.toggle("hidden", !running || Boolean(state.status.external));
   el("stop-button").classList.toggle("hidden", !running);
   el("api-link").classList.toggle("hidden", !running || !apiPort);
   if (running) {
@@ -872,6 +989,7 @@ async function savePreset(action) {
     state.selectedProfiles[draft.modelId] = result.profile.id;
     delete state.profileOptions[result.profile.id];
     delete state.profileVision[result.profile.id];
+    delete state.profileMtp[result.profile.id];
     delete state.profileGeneration[result.profile.id];
     delete state.performanceOptions[result.profile.id];
     closePresetSave();
@@ -970,8 +1088,12 @@ async function saveModelGroup(event) {
 
 function openAddModel() {
   addModelIdentityAutofill = {name: "", family: ""};
+  addModelBuildAutofill = "default";
+  addModelMtpAutofill = false;
   clearPresetMatch();
+  clearGgufInspect();
   el("add-model-form").reset();
+  fillServerBuildSelect(el("add-model-build"), "default");
   el("add-model-form").elements.namedItem("family").value = "Custom";
   el("add-model-form").elements.namedItem("quant").value = "Custom";
   el("add-model-form").elements.namedItem("profile_name").value = "Default";
@@ -990,13 +1112,17 @@ function closeAddModel() {
   el("add-model-modal").classList.add("hidden");
   el("add-model-form").reset();
   addModelIdentityAutofill = {name: "", family: ""};
+  addModelBuildAutofill = "default";
+  addModelMtpAutofill = false;
   clearPresetMatch();
+  clearGgufInspect();
 }
 
 function updateFilePickerAvailability() {
   const available = state.localFilePicker;
-  for (const id of ["browse-model-gguf", "browse-projector-gguf"]) {
+  for (const id of ["browse-model-gguf", "browse-projector-gguf", "browse-ple-gguf"]) {
     const button = el(id);
+    if (!button) continue;
     button.disabled = !available;
     button.title = available
       ? "Choose a GGUF file on this computer"
@@ -1005,12 +1131,18 @@ function updateFilePickerAvailability() {
 }
 
 async function browseForGguf(kind) {
+  const pickerFields = {
+    model: { field: "model_path", button: "browse-model-gguf" },
+    projector: { field: "mmproj_path", button: "browse-projector-gguf" },
+    ple: { field: "ple_path", button: "browse-ple-gguf" },
+  };
+  const target = pickerFields[kind];
+  if (!target) return;
   const form = el("add-model-form");
-  const isModel = kind === "model";
-  const input = form.elements.namedItem(isModel ? "model_path" : "mmproj_path");
-  const button = el(isModel ? "browse-model-gguf" : "browse-projector-gguf");
+  const input = form.elements.namedItem(target.field);
+  const button = el(target.button);
   const modelPath = form.elements.namedItem("model_path").value.trim();
-  const initialPath = input.value.trim() || (!isModel ? modelPath : "");
+  const initialPath = input.value.trim() || (kind !== "model" ? modelPath : "");
   button.disabled = true;
   try {
     const result = await request("/api/file-picker", {
@@ -1032,7 +1164,7 @@ function modelNameFromGgufPath(path) {
   const filename = path.split(/[\\/]/).pop() || "";
   let stem = filename.replace(/\.gguf$/i, "");
   stem = stem.replace(/[-_.]\d{5}-of-\d{5}$/i, "");
-  stem = stem.replace(/[-_.](?:UD[-_.])?(?:(?:IQ|Q|TQ)\d+(?:[-_.][A-Z0-9]+)*|(?:BF|F|FP)\d+|MXFP\d+)$/i, "");
+  stem = stem.replace(/[-_.](?:UD[-_.])?(?:(?:IQ|Q|TQ|PTQ|PQ)\d+(?:[-_.][A-Z0-9]+)*|(?:BF|F|FP)\d+|MXFP\d+)$/i, "");
   stem = stem.replace(/[-_.]GGUF$/i, "");
   let name = stem.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
   if (!name) return "";
@@ -1115,7 +1247,80 @@ function autofillModelIdentity(path) {
 async function handleModelPathChange() {
   const path = el("add-model-form").elements.namedItem("model_path").value.trim();
   autofillModelIdentity(path);
-  await refreshPresetMatch();
+  suggestServerBuild(path);
+  await Promise.all([refreshPresetMatch(), refreshGgufInspect()]);
+}
+
+function clearGgufInspect() {
+  const box = el("add-model-fit-preview");
+  if (!box) return;
+  box.className = "fit-preview hidden";
+  box.innerHTML = "";
+}
+
+function renderGgufInspect(info) {
+  const box = el("add-model-fit-preview");
+  if (!box) return;
+  const warn = info.needs_ple || info.fit_status === "tight_or_large";
+  const fitLabels = {
+    full_gpu: "Fits in VRAM",
+    offload: "VRAM + RAM offload",
+    ram_only: "RAM only",
+    tight_or_large: "Tight / verify memory",
+  };
+  const pillClass = info.fit_status === "offload"
+    ? "offload"
+    : info.fit_status === "tight_or_large" || info.needs_ple
+      ? "warn"
+      : "";
+  const chips = [
+    `<span class="fit-chip">Core ${escapeHtml(info.core_gib)} GiB</span>`,
+    `<span class="fit-chip">Shards ${info.found_shards.length}/${info.shard_count}</span>`,
+    info.architecture ? `<span class="fit-chip">Arch: ${escapeHtml(info.architecture)}</span>` : "",
+    info.context_length ? `<span class="fit-chip">Max ctx: ${Number(info.context_length).toLocaleString()}</span>` : "",
+    info.has_mtp ? '<span class="fit-chip">MTP head detected</span>' : "",
+    info.ple_bytes ? `<span class="fit-chip">PLE shard: ${(info.ple_bytes / (1024 ** 3)).toFixed(1)} GiB</span>` : "",
+  ].filter(Boolean).join("");
+  const pleHint = info.needs_ple
+    ? `<p>Missing split shards (${escapeHtml(info.missing_shards.join(", "))}). For GSQ-RCO models, attach the shared N-gram GGUF in <strong>N-gram / PLE shard GGUF path</strong> above.</p>`
+    : "";
+  box.className = `fit-preview${warn ? " warn" : ""}`;
+  box.innerHTML = `
+    <div class="fit-preview-top">
+      <strong>System Fit &amp; GGUF Inspection</strong>
+      <span class="fit-status-pill ${pillClass}">${escapeHtml(fitLabels[info.fit_status] || info.fit_status)}</span>
+    </div>
+    <p>${escapeHtml(info.fit_message)}</p>
+    ${pleHint}
+    <div class="fit-meta-chips">${chips}</div>`;
+}
+
+async function refreshGgufInspect() {
+  const form = el("add-model-form");
+  const modelPath = form.elements.namedItem("model_path").value.trim();
+  const mmprojPath = form.elements.namedItem("mmproj_path").value.trim();
+  const plePath = form.elements.namedItem("ple_path").value.trim();
+  if (!modelPath) {
+    clearGgufInspect();
+    return;
+  }
+  try {
+    const info = await request(
+      `/api/inspect-gguf?model_path=${encodeURIComponent(modelPath)}&mmproj_path=${encodeURIComponent(mmprojPath)}&ple_path=${encodeURIComponent(plePath)}`,
+    );
+    if (form.elements.namedItem("model_path").value.trim() !== modelPath) return;
+    renderGgufInspect(info);
+    const mtpBox = form.elements.namedItem("mtp_supported");
+    if (info.has_mtp && !mtpBox.checked && !addModelMtpAutofill) {
+      mtpBox.checked = true;
+      addModelMtpAutofill = true;
+    }
+  } catch (error) {
+    const box = el("add-model-fit-preview");
+    if (!box) return;
+    box.className = "fit-preview warn";
+    box.innerHTML = `<div class="fit-preview-top"><strong>GGUF Inspection</strong><span class="fit-status-pill warn">Unavailable</span></div><p>${escapeHtml(error.message)}</p>`;
+  }
 }
 
 function presetMatchKey() {
@@ -1331,12 +1536,15 @@ async function submitAddModel(event) {
     family: text("family"),
     model_path: text("model_path"),
     mmproj_path: text("mmproj_path"),
+    ple_path: text("ple_path"),
     alias: text("alias"),
     quant: text("quant"),
     profile_name: text("profile_name"),
     reasoning: text("reasoning"),
+    server_build: text("server_build") || "default",
     vision: formElement.elements.namedItem("vision").checked,
     no_mmap: formElement.elements.namedItem("no_mmap").checked,
+    mtp_supported: formElement.elements.namedItem("mtp_supported").checked,
     defaults: {
       context: Number.parseInt(text("context"), 10),
       temperature: Number.parseFloat(text("temperature")),
@@ -1399,6 +1607,184 @@ async function stopModel() {
   }
 }
 
+async function restartModel() {
+  const btn = el("restart-button");
+  btn.disabled = true;
+  try {
+    state.status = await request("/api/restart", { method: "POST", body: "{}" });
+    renderStatus();
+    await refreshLog();
+    toast("Active model restarted");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function formatGibFromMib(mib) {
+  return Number.isFinite(mib) ? `${(mib / 1024).toFixed(1)} GiB` : "Not detected";
+}
+
+function switchGuideTab(tabName) {
+  currentGuideTab = tabName;
+  document.querySelectorAll(".guide-tab").forEach((tab) => {
+    const active = tab.dataset.guideTab === tabName;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
+  el("guide-pane-advisor").classList.toggle("hidden", tabName !== "advisor");
+  el("guide-pane-sources").classList.toggle("hidden", tabName !== "sources");
+}
+
+function renderAdvisorPayload(data) {
+  const hw = data.hardware || {};
+  const rec = data.recommendations || {};
+  const guide = data.guide || {};
+  const runtime = hw.runtime || {};
+  const caps = [
+    runtime.supports_load_mode ? "--load-mode" : "--no-mmap only",
+    runtime.supports_ple ? "--ple" : null,
+    runtime.supports_draft_mtp ? "draft-mtp" : null,
+  ].filter(Boolean).join(" · ");
+  const gpuText = hw.gpus?.length
+    ? hw.gpus.map((gpu) => `${gpu.name} (${formatGibFromMib(gpu.total_mib)})`).join(" + ")
+    : hw.devices?.length
+      ? hw.devices.map((dev) => `${dev.id}: ${dev.description}`).join(" · ")
+      : "No discrete GPU accelerator reported";
+
+  el("advisor-hardware-strip").innerHTML = `
+    <div class="advisor-stat-card">
+      <small>Hardware tier</small>
+      <strong>${escapeHtml(rec.tier || "Detected system")}</strong>
+      <span>${escapeHtml(hw.cpu || "Unknown CPU")}</span>
+    </div>
+    <div class="advisor-stat-card">
+      <small>GPU VRAM</small>
+      <strong>${escapeHtml(formatGibFromMib(hw.vram_total_mib))}</strong>
+      <span>${escapeHtml(gpuText)}</span>
+    </div>
+    <div class="advisor-stat-card">
+      <small>System RAM</small>
+      <strong>${escapeHtml(formatGibFromMib(hw.ram_total_mib))}</strong>
+      <span>${hw.ram_avail_mib != null ? `${formatGibFromMib(hw.ram_avail_mib)} currently free` : ""}</span>
+    </div>
+    <div class="advisor-stat-card">
+      <small>Default llama-server</small>
+      <strong>${escapeHtml(runtime.version || "Configured executable")}</strong>
+      <span>${escapeHtml(caps || "Capabilities unknown")}</span>
+    </div>`;
+
+  const best = rec.best_pick;
+  const runnerUp = rec.runner_up;
+  const bannerHtml = best
+    ? `<div class="advisor-banner">
+         <strong>Recommended starting quant: ${escapeHtml(best.quant)} (${escapeHtml(best.placement_label)})</strong>
+         <p>Estimated ~${escapeHtml(best.estimated_weights_gib)} GiB weights + ~${escapeHtml(rec.estimated_kv_gib)} GiB KV cache = ~${escapeHtml(best.estimated_total_gib)} GiB total.${runnerUp ? ` Runner-up: ${escapeHtml(runnerUp.quant)} (${escapeHtml(runnerUp.placement_label)}).` : ""}</p>
+       </div>`
+    : `<div class="advisor-banner">
+         <strong>No standard quant fits comfortably in memory</strong>
+         <p>Lower total/active parameter size or context length above to see comfortable tiers.</p>
+       </div>`;
+
+  const rowsHtml = (rec.evaluations || []).map((item) => {
+    const isBest = best && item.quant === best.quant;
+    const isDimmed = item.placement === "too_large";
+    const prismNote = item.runtime === "prismml" ? " · PrismML fork" : "";
+    return `
+      <div class="advisor-row${isBest ? " best" : ""}${isDimmed ? " dimmed" : ""}">
+        <div>
+          <strong>${escapeHtml(item.quant)}${escapeHtml(prismNote)}</strong>
+          <small>${escapeHtml(item.quality)}</small>
+        </div>
+        <div>
+          <strong>~${escapeHtml(item.estimated_total_gib)} GiB</strong>
+          <small>${escapeHtml(item.estimated_weights_gib)} GiB wts</small>
+        </div>
+        <div><span class="advisor-placement ${escapeHtml(item.placement)}">${escapeHtml(item.placement_label)}</span></div>
+        <div><small>${escapeHtml(item.speed_note)}</small></div>
+      </div>`;
+  }).join("");
+
+  const picksHtml = (rec.starter_picks || []).map((pick) => `
+    <div class="advisor-pick-card">
+      <small>${escapeHtml(pick.use_case)}</small>
+      <strong>${escapeHtml(pick.model)}</strong>
+      <p><strong>${escapeHtml(pick.quant)}</strong> — ${escapeHtml(pick.notes)}</p>
+    </div>`).join("");
+
+  const tipsHtml = (rec.tips || []).map((tip) => `<li>${escapeHtml(tip)}</li>`).join("");
+
+  el("advisor-recommendations").innerHTML = `
+    ${bannerHtml}
+    <div class="advisor-section">
+      <span class="section-label">QUANTIZATION TIERS FOR THESE MODEL PARAMS</span>
+      <div class="advisor-table">${rowsHtml}</div>
+    </div>
+    <div class="advisor-section">
+      <span class="section-label">STARTER PICKS FOR YOUR SYSTEM</span>
+      <div class="advisor-picks-grid">${picksHtml}</div>
+    </div>
+    <div class="advisor-section">
+      <span class="section-label">OPTIMIZATION NOTES</span>
+      <ul class="form-note">${tipsHtml}</ul>
+    </div>`;
+
+  const renderLinkCards = (items) => (items || []).map((item) => `
+    <div class="sourcing-card">
+      <div>
+        <strong>${escapeHtml(item.name)}</strong>
+        <p>${escapeHtml(item.summary)}</p>
+      </div>
+      <a class="button secondary" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Open link ↗</a>
+    </div>`).join("");
+
+  const companionsHtml = (guide.companion_files || []).map((item) => `
+    <div class="sourcing-card">
+      <div>
+        <strong>${escapeHtml(item.label)}</strong>
+        <p>${escapeHtml(item.detail)}</p>
+      </div>
+    </div>`).join("");
+
+  el("sourcing-guide-body").innerHTML = `
+    <div class="advisor-section">
+      <span class="section-label">1. INFERENCE RUNTIMES (LLAMA.CPP BUILDS)</span>
+      <div class="sourcing-list">${renderLinkCards(guide.runtimes)}</div>
+    </div>
+    <div class="advisor-section">
+      <span class="section-label">2. WHERE TO DOWNLOAD GGUF MODELS</span>
+      <div class="sourcing-list">${renderLinkCards(guide.model_sources)}</div>
+    </div>
+    <div class="advisor-section">
+      <span class="section-label">3. COMPANION FILES CHECKLIST</span>
+      <div class="sourcing-list">${companionsHtml}</div>
+    </div>`;
+}
+
+async function refreshAdvisor() {
+  const paramsB = Number.parseFloat(el("advisor-params").value) || 9;
+  const activeRaw = el("advisor-active").value.trim();
+  const contextTokens = Number.parseInt(el("advisor-context").value, 10) || 32768;
+  try {
+    const query = `params_b=${encodeURIComponent(paramsB)}&active_params_b=${encodeURIComponent(activeRaw)}&context=${encodeURIComponent(contextTokens)}`;
+    const payload = await request(`/api/advisor?${query}`);
+    renderAdvisorPayload(payload);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function openSetupGuide() {
+  el("setup-guide-modal").classList.remove("hidden");
+  switchGuideTab(currentGuideTab || "advisor");
+  refreshAdvisor();
+}
+
+function closeSetupGuide() {
+  el("setup-guide-modal").classList.add("hidden");
+}
+
 async function pollStatus() {
   try {
     const previousStatus = state.status.status;
@@ -1450,6 +1836,8 @@ async function initialize() {
     state.performanceDefaults = session.performance_defaults;
     state.cacheTypes = session.cache_types;
     state.localFilePicker = Boolean(session.local_file_picker);
+    state.serverBuilds = Array.isArray(session.server_builds) ? session.server_builds : [];
+    fillServerBuildSelect(el("add-model-build"), "default");
     updateFilePickerAvailability();
     el("model-port-note").textContent = `One model at a time · llama-server :${state.modelPort}`;
     state.catalog = await request("/api/catalog");
@@ -1490,7 +1878,33 @@ el("librechat-summary").addEventListener("click", () => toggleServiceLauncher("l
 document.querySelectorAll(".service-action").forEach((button) => {
   button.addEventListener("click", () => controlExternalService(button));
 });
+el("restart-button").addEventListener("click", restartModel);
 el("stop-button").addEventListener("click", stopModel);
+el("setup-guide-button").addEventListener("click", openSetupGuide);
+el("setup-guide-close").addEventListener("click", closeSetupGuide);
+el("setup-guide-done").addEventListener("click", closeSetupGuide);
+el("setup-guide-open-add").addEventListener("click", () => {
+  closeSetupGuide();
+  openAddModel();
+});
+el("setup-guide-modal").addEventListener("click", (event) => {
+  if (event.target === el("setup-guide-modal")) closeSetupGuide();
+});
+document.querySelectorAll(".guide-tab").forEach((tab) => {
+  tab.addEventListener("click", () => switchGuideTab(tab.dataset.guideTab));
+});
+document.querySelectorAll(".advisor-archetype").forEach((button) => {
+  button.addEventListener("click", () => {
+    el("advisor-params").value = button.dataset.params || "9";
+    el("advisor-active").value = button.dataset.active || "";
+    el("advisor-context").value = button.dataset.context || "32768";
+    refreshAdvisor();
+  });
+});
+el("advisor-calc-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  refreshAdvisor();
+});
 el("log-toggle").addEventListener("click", toggleLogPanel);
 el("refresh-log").addEventListener("click", refreshLog);
 el("group-model-form").addEventListener("submit", saveModelGroup);
@@ -1516,9 +1930,14 @@ el("add-model-button").addEventListener("click", openAddModel);
 el("add-model-form").addEventListener("submit", submitAddModel);
 el("browse-model-gguf").addEventListener("click", () => browseForGguf("model"));
 el("browse-projector-gguf").addEventListener("click", () => browseForGguf("projector"));
+el("browse-ple-gguf").addEventListener("click", () => browseForGguf("ple"));
 el("use-preset-match").addEventListener("change", updatePresetFieldGuidance);
 el("add-model-form").elements.namedItem("model_path").addEventListener("change", handleModelPathChange);
-el("add-model-form").elements.namedItem("mmproj_path").addEventListener("change", refreshPresetMatch);
+el("add-model-form").elements.namedItem("mmproj_path").addEventListener("change", () => {
+  refreshPresetMatch();
+  refreshGgufInspect();
+});
+el("add-model-form").elements.namedItem("ple_path").addEventListener("change", refreshGgufInspect);
 el("add-model-form").elements.namedItem("name").addEventListener("change", refreshPresetMatch);
 el("add-model-close").addEventListener("click", closeAddModel);
 el("add-model-cancel").addEventListener("click", closeAddModel);
@@ -1527,6 +1946,7 @@ el("add-model-modal").addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
+  if (!el("setup-guide-modal").classList.contains("hidden")) closeSetupGuide();
   if (!el("group-model-modal").classList.contains("hidden")) closeGroupModel();
   if (!el("remove-model-modal").classList.contains("hidden")) closeRemoveModel();
   if (!el("preset-save-modal").classList.contains("hidden")) closePresetSave();

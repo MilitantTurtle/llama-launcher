@@ -25,9 +25,12 @@ import threading
 import time
 import tomllib
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import platform
+import struct
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
@@ -68,8 +71,12 @@ PERFORMANCE_KEYS = (
     "fit", "fit_target", "flash_attention", "gpu_layers",
 )
 GENERATION_KEYS = ("n_predict", "reasoning", "reasoning_budget", "reasoning_preserve")
+MTP_DEFAULT_DRAFT_N_MAX = 3
+SERVER_BUILD_ID_PATTERN = r"[a-z0-9][a-z0-9-]{0,31}"
+OPENCODE_PROVIDER_ID = "launchpad"
 CUSTOM_OPTION_SPECS = {
     "vision": {"type": bool},
+    "mtp": {"type": bool},
     "context": {"type": int, "minimum": 512, "maximum": 1_010_000},
     "temperature": {"type": float, "minimum": 0.0, "maximum": 5.0},
     "top_p": {"type": float, "minimum": 0.0, "maximum": 1.0},
@@ -219,7 +226,189 @@ def normalize_service_root(raw_value, label: str) -> str:
     return str(path.resolve())
 
 
-def load_user_settings(default_executable: str) -> dict:
+def normalize_optional_path(raw_value, label: str) -> str:
+    if raw_value in (None, ""):
+        return ""
+    if not isinstance(raw_value, str):
+        raise ValueError(f"{label} must be a path string")
+    value = raw_value.strip().strip('"')
+    if not value:
+        return ""
+    if len(value) > 1000 or "\n" in value or "\r" in value or "\0" in value:
+        raise ValueError(f"{label} path is invalid")
+    return str(Path(value).expanduser())
+
+
+def load_server_builds(raw_builds) -> dict[str, dict]:
+    """Load optional alternate llama.cpp builds (for example PrismML ternary builds)."""
+    if raw_builds in (None, {}):
+        return {}
+    if not isinstance(raw_builds, dict):
+        raise ValueError("server.builds must be a JSON object")
+    builds: dict[str, dict] = {}
+    for build_id, spec in raw_builds.items():
+        if not isinstance(build_id, str) or build_id == "default" or not re.fullmatch(SERVER_BUILD_ID_PATTERN, build_id):
+            raise ValueError(f"Invalid server build id: {build_id!r}")
+        if not isinstance(spec, dict):
+            raise ValueError(f"server.builds.{build_id} must be a JSON object")
+        raw_exe = spec.get("executable")
+        if not isinstance(raw_exe, str) or not raw_exe.strip():
+            raise ValueError(f"server.builds.{build_id}.executable is required")
+        executable_path = Path(raw_exe.strip().strip('"')).expanduser()
+        if not executable_path.is_absolute() or executable_path.name.lower() not in {"llama-server.exe", "llama-server"}:
+            raise ValueError(f"server.builds.{build_id}.executable must be an absolute path to llama-server")
+        label = spec.get("label") or build_id
+        if not isinstance(label, str) or not label.strip() or len(label.strip()) > 60:
+            raise ValueError(f"server.builds.{build_id}.label is invalid")
+        note = spec.get("note", "")
+        if not isinstance(note, str) or len(note) > 200:
+            raise ValueError(f"server.builds.{build_id}.note must be a string up to 200 characters")
+        builds[build_id] = {
+            "label": label.strip(),
+            "executable": str(executable_path),
+            "note": note.strip(),
+        }
+    return builds
+
+
+def load_opencode_settings(raw_opencode: dict | None, user_settings: dict | None = None) -> dict | None:
+    user_settings = user_settings or {}
+    has_user_keys = any(k in user_settings for k in ("opencode_sync", "opencode_config_path", "opencode_app_path"))
+    if has_user_keys:
+        sync_flag = bool(user_settings.get("opencode_sync", False))
+        cfg_path = normalize_optional_path(user_settings.get("opencode_config_path", ""), "OpenCode config")
+        app_path = normalize_optional_path(user_settings.get("opencode_app_path", ""), "OpenCode desktop app")
+    elif raw_opencode in (None, {}):
+        return None
+    else:
+        if not isinstance(raw_opencode, dict):
+            raise ValueError("opencode config must be a JSON object")
+        sync_flag = bool(raw_opencode.get("sync", False))
+        cfg_path = normalize_optional_path(raw_opencode.get("config_path", ""), "OpenCode config")
+        app_path = normalize_optional_path(raw_opencode.get("app", ""), "OpenCode desktop app")
+    if sync_flag and not cfg_path:
+        raise ValueError("opencode_config_path is required when OpenCode sync is enabled")
+    if not sync_flag and not cfg_path and not app_path:
+        return None
+    return {
+        "config_path": Path(cfg_path) if cfg_path else None,
+        "app": app_path,
+        "sync": sync_flag,
+    }
+
+
+def strip_jsonc(text: str) -> tuple[str, bool]:
+    """Remove // and /* */ comments and trailing commas outside strings. Returns (json_text, changed)."""
+    out: list[str] = []
+    index, length, in_string, changed = 0, len(text), False, False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            index = length if end == -1 else end
+            changed = True
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = length if end == -1 else end + 2
+            changed = True
+            continue
+        out.append(char)
+        index += 1
+    stripped = "".join(out)
+    without_commas = re.sub(r",(\s*[}\]])", r"\1", stripped)
+    return without_commas, changed or without_commas != stripped
+
+
+def sync_opencode_config(
+    opencode: dict | None,
+    models: list[dict],
+    server_port: int,
+    *,
+    active_context: int | None = None,
+) -> bool:
+    """Write/refresh OpenCode's 'launchpad' provider from the registry without altering other config."""
+    if not opencode or not opencode.get("sync") or not opencode.get("config_path"):
+        return False
+    path = Path(opencode["config_path"])
+    if not path.is_file():
+        LOGGER.warning("OpenCode config not found, skipping sync: %s", path)
+        return False
+    original = path.read_text(encoding="utf-8")
+    json_text, had_comments = strip_jsonc(original)
+    if had_comments:
+        LOGGER.warning("OpenCode config has comments or trailing commas; not rewriting it automatically: %s", path)
+        return False
+    try:
+        data = json.loads(json_text)
+    except json.JSONDecodeError:
+        LOGGER.warning("OpenCode config is not valid JSON; skipping sync: %s", path)
+        return False
+    if not isinstance(data, dict):
+        return False
+    contexts = [int(model["context"]) for model in models] or [32768]
+    current_context = int(active_context) if active_context else max(contexts)
+    current_output = min(32768, max(1024, current_context // 2))
+    entries: dict[str, dict] = {
+        "current": {
+            "name": "Launchpad: loaded model",
+            "limit": {"context": current_context, "output": current_output},
+        },
+    }
+    for model in models:
+        context = int(model["context"])
+        entries[model["alias"]] = {
+            "name": f"Launchpad: {model['name']}",
+            "limit": {"context": context, "output": min(32768, max(1024, context // 2))},
+        }
+    provider = {
+        "name": "Local Model Launchpad",
+        "npm": "@ai-sdk/openai-compatible",
+        "options": {
+            "baseURL": f"http://127.0.0.1:{server_port}/v1",
+            "timeout": 3600000,
+            "chunkTimeout": 3600000,
+        },
+        "models": entries,
+    }
+    providers = data.get("provider")
+    if providers is None:
+        providers = data["provider"] = {}
+    if not isinstance(providers, dict):
+        LOGGER.warning("OpenCode config 'provider' is not an object; skipping sync")
+        return False
+    if providers.get(OPENCODE_PROVIDER_ID) == provider:
+        return False
+    providers[OPENCODE_PROVIDER_ID] = provider
+    original_backup = path.with_name(path.name + ".launchpad-original")
+    if not original_backup.exists():
+        shutil.copy2(path, original_backup)
+    temp_path = path.with_name(path.name + ".tmp")
+    with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(temp_path, path)
+    LOGGER.info("Synced OpenCode provider '%s' with %s models: %s", OPENCODE_PROVIDER_ID, len(entries), path)
+    return True
+
+
+def load_user_settings(default_executable: str, default_opencode: dict | None = None) -> dict:
+    default_opencode = default_opencode or {}
     if SETTINGS_PATH.is_file():
         with SETTINGS_PATH.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -237,6 +426,9 @@ def load_user_settings(default_executable: str) -> dict:
             "vane_url": "http://127.0.0.1:32761",
             "llama_server_executable": default_executable,
             "llama_mayhem": False,
+            "opencode_sync": bool(default_opencode.get("sync", False)),
+            "opencode_config_path": str(default_opencode.get("config_path", "")),
+            "opencode_app_path": str(default_opencode.get("app", "")),
         }
     openwebui_enabled = data.get("openwebui_enabled", False)
     if not isinstance(openwebui_enabled, bool):
@@ -247,6 +439,17 @@ def load_user_settings(default_executable: str) -> dict:
     llama_mayhem = data.get("llama_mayhem", False)
     if not isinstance(llama_mayhem, bool):
         raise ValueError("llama_mayhem must be true or false")
+    opencode_sync = data.get("opencode_sync", bool(default_opencode.get("sync", False)))
+    if not isinstance(opencode_sync, bool):
+        raise ValueError("opencode_sync must be true or false")
+    opencode_config_path = normalize_optional_path(
+        data.get("opencode_config_path", default_opencode.get("config_path", "")),
+        "OpenCode config",
+    )
+    opencode_app_path = normalize_optional_path(
+        data.get("opencode_app_path", default_opencode.get("app", "")),
+        "OpenCode desktop app",
+    )
     return {
         "openwebui_enabled": openwebui_enabled,
         "openwebui_root": normalize_service_root(data.get("openwebui_root", str(DEFAULT_OPENWEBUI_ROOT)), "OpenWebUI"),
@@ -258,6 +461,9 @@ def load_user_settings(default_executable: str) -> dict:
         "vane_url": normalize_service_url(data.get("vane_url", "http://127.0.0.1:32761"), "Vane"),
         "llama_server_executable": validate_server_executable(data.get("llama_server_executable")),
         "llama_mayhem": llama_mayhem,
+        "opencode_sync": opencode_sync,
+        "opencode_config_path": opencode_config_path,
+        "opencode_app_path": opencode_app_path,
     }
 
 
@@ -499,17 +705,19 @@ def is_local_machine_address(value: str, connection_local_address: str = "") -> 
     return address in local_addresses
 
 
-def service_status(config: dict) -> dict:
-    result = {}
+def service_status(config: dict, *, timeout: float = 1.5, parallel: bool = False) -> dict:
     llama_mayhem = bool(config.get("llama_mayhem", False))
-    for service_id, spec in service_definitions(config).items():
+    definitions = service_definitions(config)
+
+    def probe(item: tuple[str, dict]) -> tuple[str, dict]:
+        service_id, spec = item
         managed = False
         listening = False
         if "port" in spec:
             listening = bool(listener_pids(spec["port"]))
             managed = validated_managed_service_record(service_id, spec) is not None
-        live = url_is_live(spec["health_url"])
-        result[service_id] = {
+        live = url_is_live(spec["health_url"], timeout=timeout)
+        return service_id, {
             "id": service_id,
             "name": spec["name"],
             "live": live,
@@ -530,7 +738,41 @@ def service_status(config: dict) -> dict:
                 else "Ready to start"
             ),
         }
-    return result
+
+    if not parallel or len(definitions) <= 1:
+        return dict(probe(item) for item in definitions.items())
+    with ThreadPoolExecutor(max_workers=len(definitions)) as pool:
+        return dict(pool.map(probe, definitions.items()))
+
+
+def fast_tray_service_status(config: dict) -> list[dict]:
+    """Probe connected services quickly in parallel while preserving public ownership flags."""
+    probed = service_status(config, timeout=0.25, parallel=True)
+    items: list[dict] = []
+    for entry in probed.values():
+        item = dict(entry)
+        item["controllable"] = bool(item.get("can_start") or item.get("can_stop") or item.get("can_restart"))
+        items.append(item)
+    return items
+
+
+def copy_text_to_clipboard(text: str) -> bool:
+    """Copy plain text to the Windows clipboard."""
+    if os.name != "nt":
+        return False
+    clip = shutil.which("clip") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "clip.exe")
+    if not Path(clip).is_file():
+        return False
+    completed = subprocess.run(
+        [clip],
+        input=text,
+        text=True,
+        encoding="utf-8",
+        timeout=3,
+        check=False,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    return completed.returncode == 0
 
 
 def system_resources() -> dict:
@@ -566,7 +808,7 @@ def system_resources() -> dict:
     if nvidia_smi:
         try:
             completed = subprocess.run(
-                [nvidia_smi, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                [nvidia_smi, "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -574,10 +816,17 @@ def system_resources() -> dict:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             values = []
+            gpus = []
             for line in completed.stdout.splitlines():
                 parts = [part.strip() for part in line.split(",")]
-                if len(parts) == 2:
-                    values.append((int(parts[0]), int(parts[1])))
+                if len(parts) == 3:
+                    used_i, total_i = int(parts[1]), int(parts[2])
+                    values.append((used_i, total_i))
+                    gpus.append({"name": parts[0], "used_mib": used_i, "total_mib": total_i})
+                elif len(parts) == 2:
+                    used_i, total_i = int(parts[0]), int(parts[1])
+                    values.append((used_i, total_i))
+                    gpus.append({"name": "NVIDIA GPU", "used_mib": used_i, "total_mib": total_i})
             if values:
                 used = sum(item[0] for item in values)
                 total = sum(item[1] for item in values)
@@ -586,10 +835,474 @@ def system_resources() -> dict:
                     "total_mib": total,
                     "percent": round(used * 100 / total) if total else 0,
                     "gpu_count": len(values),
+                    "gpus": gpus,
                 }
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     return {"ram": ram, "vram": vram, "updated_at": utc_now()}
+
+
+_SERVER_DEVICES_CACHE: dict[tuple[str, float], list[tuple[str, str]]] = {}
+_SERVER_HELP_CACHE: dict[tuple[str, float], str] = {}
+
+
+def cpu_processor_name() -> str:
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if isinstance(value, str) and value.strip():
+                    return re.sub(r"\s+", " ", value).strip()
+        except OSError:
+            pass
+    return platform.processor() or platform.machine() or "Unknown CPU"
+
+
+def parse_device_list(output: str) -> list[tuple[str, str]]:
+    devices: list[tuple[str, str]] = []
+    in_section = False
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("available devices"):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        match = re.match(r"^([^:\s]+)\s*:\s*(.+)$", line)
+        if match:
+            devices.append((match.group(1), match.group(2).strip()))
+    return devices
+
+
+def detect_server_devices(executable: str) -> list[tuple[str, str]]:
+    exe_path = Path(executable)
+    if not exe_path.is_file():
+        return []
+    try:
+        cache_key = (str(exe_path), exe_path.stat().st_mtime)
+    except OSError:
+        return []
+    cached = _SERVER_DEVICES_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+    try:
+        completed = subprocess.run(
+            [str(exe_path), "--list-devices"],
+            cwd=str(exe_path.parent),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    devices = parse_device_list(f"{completed.stdout}\n{completed.stderr}")
+    _SERVER_DEVICES_CACHE[cache_key] = devices
+    return list(devices)
+
+
+def server_help_text(executable: str) -> str:
+    """Return and cache `llama-server --help` output for build capability detection."""
+    exe_path = Path(executable)
+    if not exe_path.is_file():
+        return ""
+    try:
+        cache_key = (str(exe_path), exe_path.stat().st_mtime)
+    except OSError:
+        return ""
+    cached = _SERVER_HELP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        completed = subprocess.run(
+            [str(exe_path), "--help"],
+            cwd=str(exe_path.parent),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        help_text = f"{completed.stdout}\n{completed.stderr}"
+    except (OSError, subprocess.SubprocessError):
+        help_text = ""
+    _SERVER_HELP_CACHE[cache_key] = help_text
+    return help_text
+
+
+def no_mmap_args(executable: str) -> list[str]:
+    """Use `--load-mode none` on llama.cpp v1.0+ builds that removed `--no-mmap`."""
+    help_text = server_help_text(executable)
+    if "--load-mode" in help_text and "--no-mmap" not in help_text:
+        return ["--load-mode", "none"]
+    return ["--no-mmap"]
+
+
+def detect_hardware_profile(executable: str | None = None) -> dict:
+    resources = system_resources()
+    ram = resources.get("ram")
+    vram = resources.get("vram")
+    devices = detect_server_devices(executable) if executable else []
+    gpus = list((vram or {}).get("gpus") or [])
+    vram_total_mib = vram.get("total_mib") if vram else None
+    vram_free_mib = max(0, vram["total_mib"] - vram["used_mib"]) if vram else None
+    if vram_total_mib is None and devices:
+        parsed_totals = []
+        for device_id, desc in devices:
+            mem_match = re.search(r"\((\d+)\s*MiB", desc, re.IGNORECASE)
+            free_match = re.search(r",\s*(\d+)\s*MiB\s*free", desc, re.IGNORECASE)
+            if mem_match:
+                total_i = int(mem_match.group(1))
+                free_i = int(free_match.group(1)) if free_match else total_i
+                parsed_totals.append((total_i, free_i))
+                gpus.append({"name": f"{device_id}: {desc.split('(')[0].strip()}", "total_mib": total_i, "used_mib": max(0, total_i - free_i)})
+        if parsed_totals:
+            vram_total_mib = sum(x[0] for x in parsed_totals)
+            vram_free_mib = sum(x[1] for x in parsed_totals)
+    help_text = server_help_text(executable) if executable else ""
+    version_text = ""
+    if executable and Path(executable).is_file():
+        try:
+            res = subprocess.run(
+                [executable, "--version"],
+                cwd=str(Path(executable).parent),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            lines = [line.strip() for line in f"{res.stdout}\n{res.stderr}".splitlines() if line.strip()]
+            version_text = next((line for line in lines if "version:" in line.lower()), lines[0] if lines else "")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "cpu": cpu_processor_name(),
+        "ram_total_mib": ram["total_mib"] if ram else None,
+        "ram_avail_mib": max(0, ram["total_mib"] - ram["used_mib"]) if ram else None,
+        "vram_total_mib": vram_total_mib,
+        "vram_free_mib": vram_free_mib,
+        "gpus": gpus,
+        "devices": [{"id": d_id, "description": desc} for d_id, desc in devices],
+        "runtime": {
+            "executable": executable or "",
+            "version": version_text,
+            "supports_load_mode": "--load-mode" in help_text,
+            "supports_ple": "--ple" in help_text or "--shard" in help_text,
+            "supports_draft_mtp": "draft-mtp" in help_text,
+        },
+    }
+
+
+QUANT_TIERS = (
+    {"quant": "Q8_0", "bpp": 8.5, "quality": "Near-lossless", "runtime": "stock"},
+    {"quant": "Q6_K", "bpp": 6.6, "quality": "Very high", "runtime": "stock"},
+    {"quant": "Q5_K_M", "bpp": 5.7, "quality": "High", "runtime": "stock"},
+    {"quant": "Q4_K_M / UD-Q4_K_XL", "bpp": 4.85, "quality": "Sweet spot", "runtime": "stock"},
+    {"quant": "IQ4_XS", "bpp": 4.35, "quality": "Compact 4-bit", "runtime": "stock"},
+    {"quant": "IQ3_S", "bpp": 3.6, "quality": "Solid 3-bit", "runtime": "stock"},
+    {"quant": "IQ3_XXS", "bpp": 3.3, "quality": "Aggressive 3-bit (great for GSQ-RCO)", "runtime": "stock"},
+    {"quant": "Q2_K_XL", "bpp": 3.05, "quality": "Compact 2/3-bit", "runtime": "stock"},
+    {"quant": "IQ2_S", "bpp": 2.75, "quality": "Smallest non-ternary", "runtime": "stock"},
+    {"quant": "PTQ1_0 (Ternary)", "bpp": 1.65, "quality": "1-bit ternary (needs PrismML fork)", "runtime": "prismml"},
+)
+
+
+def recommend_quants_for_system(
+    vram_mib: int | None,
+    ram_mib: int | None,
+    *,
+    params_b: float = 9.0,
+    active_params_b: float | None = None,
+    context_tokens: int = 32768,
+) -> dict:
+    """Estimate quant fit and starter picks for the user's VRAM + RAM."""
+    params_b = max(0.5, min(float(params_b), 1000.0))
+    is_moe = active_params_b is not None and 0 < float(active_params_b) < params_b * 0.6
+    context_tokens = max(512, min(int(context_tokens), 1_048_576))
+    vram_gib = (vram_mib or 0) / 1024.0
+    ram_gib = (ram_mib or 0) / 1024.0
+    vram_budget = max(0.0, vram_gib - 0.85) if vram_mib else 0.0
+    ram_budget = max(0.0, ram_gib - 4.5) if ram_mib else 0.0
+    total_budget = vram_budget + ram_budget
+    kv_gib_per_32k = (0.75 if is_moe else max(0.6, min(4.0, params_b * 0.085)))
+    kv_gib = kv_gib_per_32k * (context_tokens / 32768.0)
+
+    evaluations: list[dict] = []
+    best_pick = None
+    runner_up = None
+    for tier in QUANT_TIERS:
+        weights_gib = params_b * (tier["bpp"] / 8.0) * 1.04
+        needed_total = weights_gib + kv_gib
+        if vram_budget > 0 and needed_total <= vram_budget:
+            placement = "full_gpu"
+            placement_label = "Full GPU (fastest)"
+            speed_note = "All weights + context fit in VRAM"
+        elif is_moe and vram_budget >= 3.5 and needed_total <= total_budget:
+            placement = "moe_offload"
+            placement_label = "GPU + RAM MoE offload"
+            speed_note = "Attention + KV in VRAM, routed experts in RAM (use batch/ubatch 2048)"
+        elif vram_budget > 0 and needed_total <= total_budget:
+            placement = "cpu_spill"
+            placement_label = "Partial CPU/RAM spill (slow)"
+            speed_note = "Dense weights exceed VRAM; decode slows down significantly"
+        elif needed_total <= ram_budget:
+            placement = "cpu_only"
+            placement_label = "System RAM / CPU only"
+            speed_note = "Runs on CPU RAM without GPU offload"
+        else:
+            placement = "too_large"
+            placement_label = "Exceeds VRAM + RAM"
+            speed_note = "Too large for available memory"
+        entry = {
+            "quant": tier["quant"],
+            "quality": tier["quality"],
+            "runtime": tier["runtime"],
+            "estimated_weights_gib": round(weights_gib, 1),
+            "estimated_total_gib": round(needed_total, 1),
+            "placement": placement,
+            "placement_label": placement_label,
+            "speed_note": speed_note,
+        }
+        evaluations.append(entry)
+        if tier["runtime"] == "stock" and placement in {"full_gpu", "moe_offload"}:
+            if best_pick is None:
+                best_pick = entry
+            elif runner_up is None:
+                runner_up = entry
+    if best_pick is None:
+        for entry in evaluations:
+            if entry["placement"] in {"cpu_spill", "cpu_only"}:
+                best_pick = entry
+                break
+
+    if vram_gib >= 20:
+        tier_name = "High VRAM (20+ GB)"
+        starter_picks = [
+            {"use_case": "Fast coding & general (Full GPU)", "model": "Qwen 3.6 27B / Qwen 3.8 27B", "quant": "Q4_K_M or IQ4_XS", "notes": "Fits completely in VRAM with generous context."},
+            {"use_case": "Large MoE (Full/near-full GPU)", "model": "Qwen 4 35B A3B / Qwen 3.6 35B A3B", "quant": "UD-Q4_K_XL or Q4_K_M", "notes": "3B active params; enable MTP on Qwen 4 if VRAM allows."},
+        ]
+    elif vram_gib >= 11:
+        tier_name = "Mid-High VRAM (11–19 GB)"
+        starter_picks = [
+            {"use_case": "Fast daily coding (Full GPU)", "model": "Qwen 3.5 9B / Gemma 4 12B QAT", "quant": "Q6_K or Q4_K_M", "notes": "Full GPU with 64K+ context headroom."},
+            {"use_case": "Top reasoning/coding MoE", "model": "Qwen 4 35B A3B / Qwen 3.6 35B A3B", "quant": "UD-Q4_K_XL or IQ3_XXS (GSQ-RCO)", "notes": "Offloads experts to RAM; set batch/ubatch 2048."},
+        ]
+    elif vram_gib >= 6.5:
+        tier_name = "8 GB VRAM class" + (" + 24+ GB RAM" if ram_gib >= 24 else "")
+        starter_picks = [
+            {"use_case": "Fast full-GPU all-rounder", "model": "Qwen 3.5 9B / Gemma 4 E4B", "quant": "Q4_K_M or UD-Q4_K_XL", "notes": "Keeps all layers in 8 GB VRAM."},
+            {"use_case": "Best coding & reasoning (MoE offload)" if ram_gib >= 24 else "Compact 12B tight GPU fit", "model": "Qwen 4 35B A3B GSQ-RCO" if ram_gib >= 24 else "Gemma 4 12B QAT", "quant": "IQ3_XXS + BF16/Q8_0 --ple" if ram_gib >= 24 else "Q4_0", "notes": "Uses SSD n-gram (--ple) + RAM offload with batch/ubatch 2048." if ram_gib >= 24 else "Tight VRAM fit; avoid spilling to system RAM."},
+            {"use_case": "Experimental 27B full-GPU", "model": "Ternary Bonsai 2 27B", "quant": "PTQ1_0 (PrismML fork)", "notes": "Use PrismML build, -ngl 99, --fit off, batch 512/256, 32K max context."},
+        ]
+    elif vram_gib >= 3.5:
+        tier_name = "Entry GPU (4–6 GB VRAM)"
+        starter_picks = [
+            {"use_case": "Fast GPU-fit coding/chat", "model": "Qwen 3.5 4B / Gemma 4 E4B", "quant": "Q4_K_M or IQ4_XS", "notes": "Keeps active weights in 4–6 GB VRAM."},
+            {"use_case": "Ultra-light tool use", "model": "MiniCPM5 1B / Qwen 3.5 2B–4B", "quant": "Q8_0 or Q6_K", "notes": "High precision at tiny footprint."},
+        ]
+    else:
+        tier_name = "CPU / System RAM only"
+        starter_picks = [
+            {"use_case": "Small fast CPU model", "model": "Qwen 3.5 4B / MiniCPM5 1B", "quant": "Q4_K_M or Q5_K_M", "notes": "Select --device none if no GPU accelerator is available."},
+            {"use_case": "Small-active MoE on RAM", "model": "Qwen 4 35B A3B (if 32+ GB RAM)", "quant": "IQ3_XXS or Q2_K_XL", "notes": "Only 3B active params per token, though prefill is slower without GPU."},
+        ]
+
+    tips = [
+        "Dense models perform best when 100% of layers and KV cache stay inside VRAM (<= 85-90% of total VRAM).",
+        "MoE models with small active parameters (like 35B-A3B) offload well to system RAM: keep --fit on and raise batch/ubatch to 2048/2048 for faster prompt prefill.",
+        "For Qwen 4 GSQ-RCO quants, keep the n-gram (--ple) table on an NVMe/SATA SSD so llama.cpp lazy-reads rows on demand without filling RAM.",
+        "PTQ1_0 / PQ2_0 ternary models require the PrismML llama.cpp fork registered under server.builds in config.json.",
+    ]
+    return {
+        "tier": tier_name,
+        "vram_gib": round(vram_gib, 1),
+        "ram_gib": round(ram_gib, 1),
+        "vram_budget_gib": round(vram_budget, 1),
+        "ram_budget_gib": round(ram_budget, 1),
+        "estimated_kv_gib": round(kv_gib, 2),
+        "best_pick": best_pick,
+        "runner_up": runner_up,
+        "evaluations": evaluations,
+        "starter_picks": starter_picks,
+        "tips": tips,
+    }
+
+
+def sourcing_guide_payload() -> dict:
+    return {
+        "runtimes": [
+            {
+                "name": "Official llama.cpp (Recommended)",
+                "url": "https://github.com/ggml-org/llama.cpp/releases",
+                "summary": "Download the latest Windows prebuilt archive: win-cuda-12.4-x64 + cudart-llama-bin-win-cuda-12.4-x64 for NVIDIA GPUs, win-vulkan-x64 for AMD/Intel/mixed GPUs, or win-cpu-x64 for CPU. Use v1.1.1 (b12977) or newer for Qwen 4, --ple, and MTP.",
+            },
+            {
+                "name": "PrismML llama.cpp fork (Ternary only)",
+                "url": "https://huggingface.co/prism-ml",
+                "summary": "Only needed if you run PTQ1_0 / PQ2_0 ternary models (such as Ternary Bonsai 2 27B). Extract to its own folder and add it under server.builds in config.json so Launchpad switches builds per model card.",
+            },
+        ],
+        "model_sources": [
+            {
+                "name": "Trending GGUF models on Hugging Face",
+                "url": "https://huggingface.co/models?library=gguf&pipeline_tag=text-generation&sort=trending",
+                "summary": "Browse recent open-weight models packaged in GGUF format. Reputable quant repos include Qwen, google, unsloth, bartowski, ggml-org, and ISTA-DASLab (GSQ-RCO).",
+            },
+            {
+                "name": "Qwen 4 35B A3B (GSQ-RCO GGUFs)",
+                "url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                "summary": "Non-uniform GGUFs tuned for low-VRAM + MoE offload. Download one model shard (e.g. IQ3_XXS-00001-of-00002.gguf) plus ngram/Qwen4-35B-A3B-ngram-BF16.gguf (or Q8_0.gguf for smaller disk usage) on an SSD.",
+            },
+        ],
+        "companion_files": [
+            {"label": "Main model (.gguf)", "detail": "Required. If split across multiple parts (-00001-of-0000N.gguf), keep all numbered shards in the same folder and select part 00001."},
+            {"label": "Vision projector (mmproj-*.gguf)", "detail": "Optional. Download only if you want image inputs; pick it in Projector GGUF path."},
+            {"label": "N-gram / PLE shard (--ple)", "detail": "Required for Qwen 4 GSQ-RCO when using the shared ngram/*.gguf file instead of renaming a -00002 shard. Place on an SSD and select it in N-gram / PLE shard path."},
+            {"label": "MTP speculative draft head", "detail": "Built into Qwen 4 GGUFs (layer blk.40). Turn on the MTP checkbox / toggle if your GPU has headroom and benchmark speed."},
+        ],
+    }
+
+
+def _read_gguf_header_summary(path: Path) -> dict:
+    summary = {"architecture": None, "context_length": None, "split_count": 1, "has_mtp": False, "has_ple": False}
+    try:
+        with path.open("rb") as handle:
+            if handle.read(4) != b"GGUF":
+                return summary
+            _ver, n_tensors, n_kv = struct.unpack("<IQQ", handle.read(20))
+            scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+            scalar_fmts = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d"}
+
+            def read_str() -> str:
+                n = struct.unpack("<Q", handle.read(8))[0]
+                if n > 1_048_576:
+                    handle.seek(n, os.SEEK_CUR)
+                    return ""
+                return handle.read(n).decode("utf-8", errors="replace")
+
+            def read_or_skip(vtype: int, keep: bool):
+                if vtype in scalar_sizes:
+                    raw = handle.read(scalar_sizes[vtype])
+                    return struct.unpack(scalar_fmts[vtype], raw)[0] if keep else None
+                if vtype == 8:
+                    return read_str() if keep else (handle.seek(struct.unpack("<Q", handle.read(8))[0], os.SEEK_CUR), None)[1]
+                if vtype == 9:
+                    atype, alen = struct.unpack("<IQ", handle.read(12))
+                    if atype in scalar_sizes:
+                        if keep and alen <= 8:
+                            return [struct.unpack(scalar_fmts[atype], handle.read(scalar_sizes[atype]))[0] for _ in range(alen)]
+                        handle.seek(scalar_sizes[atype] * alen, os.SEEK_CUR)
+                    else:
+                        for _ in range(alen):
+                            read_or_skip(atype, False)
+                    return None
+                raise ValueError("Unsupported GGUF value type")
+
+            for _ in range(min(n_kv, 256)):
+                key = read_str()
+                vtype = struct.unpack("<I", handle.read(4))[0]
+                keep = (
+                    key in {"general.architecture", "split.count"}
+                    or key.endswith((".context_length", ".nextn_predict_layers", ".ple.layers"))
+                )
+                val = read_or_skip(vtype, keep)
+                if key == "general.architecture" and isinstance(val, str):
+                    summary["architecture"] = val
+                elif key == "split.count" and isinstance(val, int):
+                    summary["split_count"] = val
+                elif key.endswith(".context_length") and isinstance(val, int):
+                    summary["context_length"] = val
+                elif key.endswith(".nextn_predict_layers") and isinstance(val, int) and val > 0:
+                    summary["has_mtp"] = True
+                elif key.endswith(".ple.layers"):
+                    summary["has_ple"] = True
+            if not summary["has_mtp"] and n_tensors <= 2048:
+                for _ in range(n_tensors):
+                    tname = read_str()
+                    nd = struct.unpack("<I", handle.read(4))[0]
+                    handle.seek(8 * nd + 12, os.SEEK_CUR)
+                    if ".nextn." in tname:
+                        summary["has_mtp"] = True
+                        break
+    except (OSError, ValueError, struct.error):
+        pass
+    return summary
+
+
+def inspect_gguf_target(model_path: str, mmproj_path: str = "", ple_path: str = "", hardware: dict | None = None) -> dict:
+    validated_model = Path(ModelRegistry._validate_path(model_path, "Model path"))
+    validated_mmproj = Path(ModelRegistry._validate_path(mmproj_path, "Projector path", required=False)) if mmproj_path else None
+    validated_ple = Path(ModelRegistry._validate_path(ple_path, "N-gram / PLE shard path", required=False)) if ple_path else None
+
+    header = _read_gguf_header_summary(validated_model)
+    split_match = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", validated_model.name, re.IGNORECASE)
+    found_shards = [validated_model]
+    missing_shards: list[str] = []
+    if split_match:
+        prefix, _idx, total_str = split_match.groups()
+        total_shards = max(int(total_str), header["split_count"])
+        found_shards = []
+        for idx in range(1, total_shards + 1):
+            candidate = validated_model.with_name(f"{prefix}-{idx:05d}-of-{total_shards:05d}.gguf")
+            if candidate.is_file():
+                found_shards.append(candidate)
+            else:
+                missing_shards.append(candidate.name)
+    total_model_bytes = sum(item.stat().st_size for item in found_shards)
+    mmproj_bytes = validated_mmproj.stat().st_size if validated_mmproj else 0
+    ple_bytes = validated_ple.stat().st_size if validated_ple else 0
+    needs_ple = bool((header["has_ple"] or header["split_count"] > 1) and missing_shards and not validated_ple)
+
+    vram_gib = ((hardware or {}).get("vram_total_mib") or 0) / 1024.0
+    ram_gib = ((hardware or {}).get("ram_total_mib") or 0) / 1024.0
+    core_gib = (total_model_bytes + mmproj_bytes) / (1024 ** 3)
+    if vram_gib > 0 and core_gib <= max(0.0, vram_gib - 1.0):
+        fit_status = "full_gpu"
+        fit_message = f"Core weights ({core_gib:.1f} GiB) should fit in {vram_gib:.1f} GiB VRAM."
+    elif vram_gib > 0 and ram_gib > 0 and core_gib <= max(0.0, vram_gib + ram_gib - 5.0):
+        fit_status = "offload"
+        fit_message = (
+            f"Core weights ({core_gib:.1f} GiB) exceed {vram_gib:.1f} GiB VRAM and will offload to {ram_gib:.1f} GiB RAM "
+            "(fast on small-active MoEs with batch/ubatch 2048; slow on dense models)."
+        )
+    elif ram_gib > 0 and core_gib <= max(0.0, ram_gib - 5.0):
+        fit_status = "ram_only"
+        fit_message = f"Core weights ({core_gib:.1f} GiB) fit only in system RAM ({ram_gib:.1f} GiB)."
+    else:
+        fit_status = "tight_or_large"
+        fit_message = f"Core weights are {core_gib:.1f} GiB; verify memory headroom before loading."
+
+    return {
+        "model_path": str(validated_model),
+        "total_model_bytes": total_model_bytes,
+        "core_gib": round(core_gib, 2),
+        "mmproj_bytes": mmproj_bytes,
+        "ple_bytes": ple_bytes,
+        "shard_count": max(header["split_count"], len(found_shards) + len(missing_shards)),
+        "found_shards": [p.name for p in found_shards],
+        "missing_shards": missing_shards,
+        "needs_ple": needs_ple,
+        "architecture": header["architecture"],
+        "context_length": header["context_length"],
+        "has_mtp": header["has_mtp"],
+        "has_ple": header["has_ple"],
+        "fit_status": fit_status,
+        "fit_message": fit_message,
+    }
 
 
 def listener_pids(port: int) -> list[int]:
@@ -883,7 +1596,9 @@ def load_config() -> dict:
     else:
         authentication = {"enabled": False, "username": "", "password_hash": ""}
     config["authentication"] = authentication
-    user_settings = load_user_settings(server["executable"])
+    config["_server_builds"] = load_server_builds(server.get("builds"))
+    raw_opencode = config.get("opencode") if isinstance(config.get("opencode"), dict) else None
+    user_settings = load_user_settings(server["executable"], raw_opencode)
     server["executable"] = user_settings["llama_server_executable"]
     config["openwebui_enabled"] = user_settings["openwebui_enabled"]
     config["openwebui_root"] = user_settings["openwebui_root"]
@@ -894,6 +1609,10 @@ def load_config() -> dict:
     config["vane_enabled"] = user_settings["vane_enabled"]
     config["vane_url"] = user_settings["vane_url"]
     config["llama_mayhem"] = user_settings["llama_mayhem"]
+    config["opencode_sync"] = user_settings["opencode_sync"]
+    config["opencode_config_path"] = user_settings["opencode_config_path"]
+    config["opencode_app_path"] = user_settings["opencode_app_path"]
+    config["_opencode"] = load_opencode_settings(raw_opencode, user_settings)
     config["_networks"] = [ipaddress.ip_network(value, strict=False) for value in config["allowed_networks"]]
     config["_models_path"] = (APP_DIR / config["models_file"]).resolve()
     return config
@@ -1030,6 +1749,7 @@ class ModelRegistry:
         self.lock = threading.RLock()
         self.data: dict = {}
         self._profiles: dict[str, tuple[dict, dict]] = {}
+        self.on_change = None
         self.reload()
 
     @staticmethod
@@ -1062,8 +1782,19 @@ class ModelRegistry:
             raise ValueError(f"Invalid model id: {model.get('id')!r}")
         self._validate_path(model["model_path"], "Model path")
         self._validate_path(model.get("mmproj_path"), "Projector path", required=False)
+        self._validate_path(model.get("ple_path"), "N-gram / PLE shard path", required=False)
         normalize_options({"context": model["context"]})
         self._validate_extra_args(model.get("extra_args"), f"{model['id']}.extra_args")
+        server_build = model.get("server_build")
+        if server_build is not None:
+            if not isinstance(server_build, str) or server_build == "default" or not re.fullmatch(SERVER_BUILD_ID_PATTERN, server_build):
+                raise ValueError(f"{model['id']}.server_build must be a configured llama.cpp build id")
+        if "mtp_supported" in model and not isinstance(model["mtp_supported"], bool):
+            raise ValueError(f"{model['id']}.mtp_supported must be true or false")
+        if "mtp_draft_n_max" in model:
+            draft_max = model["mtp_draft_n_max"]
+            if not isinstance(draft_max, int) or isinstance(draft_max, bool) or not 1 <= draft_max <= 16:
+                raise ValueError(f"{model['id']}.mtp_draft_n_max must be a whole number from 1 to 16")
         environment = model.get("environment", {})
         if not isinstance(environment, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in environment.items()):
             raise ValueError(f"{model['id']}.environment must contain string values")
@@ -1098,6 +1829,11 @@ class ModelRegistry:
                 performance = normalize_options(profile["performance"])
                 if performance["ubatch_size"] > performance["batch_size"]:
                     raise ValueError(f"{profile_id}.performance ubatch_size cannot exceed batch_size")
+            if "mtp" in profile:
+                if not isinstance(profile["mtp"], bool):
+                    raise ValueError(f"{profile_id}.mtp must be true or false")
+                if profile["mtp"] and not model.get("mtp_supported"):
+                    raise ValueError(f"{profile_id} enables MTP without model mtp_supported")
             self._validate_extra_args(profile.get("extra_args"), f"{profile_id}.extra_args")
 
     def reload(self) -> None:
@@ -1118,6 +1854,25 @@ class ModelRegistry:
                     profiles[profile["id"]] = (model, profile)
             self.data = data
             self._profiles = profiles
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                LOGGER.exception("Model registry change hook failed")
+
+    def launch_menu(self) -> list[dict]:
+        with self.lock:
+            return [
+                {
+                    "id": model["id"],
+                    "name": model["name"],
+                    "profiles": [
+                        {"id": profile["id"], "name": profile["name"]}
+                        for profile in model["profiles"]
+                    ],
+                }
+                for model in self.data["models"]
+            ]
 
     def catalog(self) -> list[dict]:
         with self.lock:
@@ -1129,6 +1884,7 @@ class ModelRegistry:
                         **profile["sampling"],
                     }
                     projector_path = model.get("mmproj_path")
+                    ple_path = model.get("ple_path")
                     items.append({
                         "id": profile["id"],
                         "model_id": model["id"],
@@ -1139,11 +1895,15 @@ class ModelRegistry:
                         "quant": model["quant"],
                         "vision": profile["vision"],
                         "projector": Path(projector_path).name if projector_path else None,
+                        "ple": Path(ple_path).name if ple_path else None,
                         "recommended": recommended,
                         "generation": generation_defaults(profile),
                         "performance": copy.deepcopy(profile.get("performance")),
                         "customizable": True,
                         "source": model.get("source", "built-in"),
+                        "server_build": model.get("server_build", "default"),
+                        "mtp_supported": bool(model.get("mtp_supported", False)),
+                        "mtp": bool(profile.get("mtp", False)),
                     })
             return items
 
@@ -1193,10 +1953,12 @@ class ModelRegistry:
     def save_profile_settings(self, profile_id: str, action: str, raw_settings, profile_name=None) -> dict:
         if action not in {"overwrite", "new"}:
             raise ValueError("action must be overwrite or new")
-        if not isinstance(raw_settings, dict) or set(raw_settings) != {"vision", "context", "sampling", "generation", "performance"}:
-            raise ValueError("Preset settings must include vision, context, sampling, generation, and performance")
+        if not isinstance(raw_settings, dict) or set(raw_settings) - {"mtp"} != {"vision", "context", "sampling", "generation", "performance"}:
+            raise ValueError("Preset settings must include vision, context, sampling, generation, and performance (mtp is optional)")
         if not isinstance(raw_settings["vision"], bool):
             raise ValueError("vision must be true or false")
+        if "mtp" in raw_settings and not isinstance(raw_settings["mtp"], bool):
+            raise ValueError("mtp must be true or false")
         context = normalize_options({"context": raw_settings["context"]})["context"]
         if not isinstance(raw_settings["sampling"], dict) or set(raw_settings["sampling"]) != set(SAMPLING_KEYS):
             raise ValueError("sampling must contain all supported sampling fields")
@@ -1228,6 +1990,8 @@ class ModelRegistry:
                     found = True
                     if raw_settings["vision"] and not model.get("mmproj_path"):
                         raise ValueError("Image input cannot be enabled without a projector")
+                    if raw_settings.get("mtp") and not model.get("mtp_supported"):
+                        raise ValueError("MTP speculative decoding cannot be enabled for a model without an MTP head")
                     saved_profile = copy.deepcopy(profile)
                     if action == "new":
                         base_id = f"{profile_id[:54]}-{slugify(profile_name)}"[:88].rstrip("-")
@@ -1240,6 +2004,11 @@ class ModelRegistry:
                         saved_profile["name"] = profile_name
                         saved_profile["mode"] = profile_name
                     saved_profile["vision"] = raw_settings["vision"]
+                    if "mtp" in raw_settings:
+                        if raw_settings["mtp"]:
+                            saved_profile["mtp"] = True
+                        else:
+                            saved_profile.pop("mtp", None)
                     saved_profile["context"] = context
                     saved_profile["sampling"] = {key: sampling[key] for key in SAMPLING_KEYS}
                     saved_profile["reasoning"] = generation["reasoning"]
@@ -1328,6 +2097,35 @@ class ModelRegistry:
             LOGGER.info("Updated model group: id=%s group=%s", model_id, group)
             return {"id": model_id, "name": model["name"], "group": group}
 
+    def update_model_build(self, model_id: str, build_id) -> dict:
+        if not isinstance(build_id, str) or not (build_id == "default" or re.fullmatch(SERVER_BUILD_ID_PATTERN, build_id)):
+            raise ValueError("A valid llama.cpp build id is required")
+        with self.lock:
+            updated = copy.deepcopy(self.data)
+            model = next((item for item in updated["models"] if item["id"] == model_id), None)
+            if model is None:
+                raise KeyError("Unknown model")
+            if build_id == "default":
+                model.pop("server_build", None)
+            else:
+                model["server_build"] = build_id
+            profile_ids: set[str] = set()
+            for item in updated["models"]:
+                self._validate_model(item, profile_ids)
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            shutil.copy2(self.path, self.backup_dir / f"models-{stamp}.json")
+            temp_path = self.path.with_suffix(".json.tmp")
+            with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                json.dump(updated, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.path)
+            self.reload()
+            LOGGER.info("Updated model llama.cpp build: id=%s build=%s", model_id, build_id)
+            return {"id": model_id, "name": model["name"], "server_build": build_id}
+
     def add_model(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("Model definition must be a JSON object")
@@ -1346,12 +2144,22 @@ class ModelRegistry:
 
         model_path = self._validate_path(payload.get("model_path"), "Model path")
         mmproj_path = self._validate_path(payload.get("mmproj_path"), "Projector path", required=False)
+        ple_path = self._validate_path(payload.get("ple_path"), "N-gram / PLE shard path", required=False)
         vision = payload.get("vision", False)
         no_mmap = payload.get("no_mmap", False)
-        if not isinstance(vision, bool) or not isinstance(no_mmap, bool):
-            raise ValueError("vision and no_mmap must be true or false")
+        mtp_supported = payload.get("mtp_supported", False)
+        if not isinstance(vision, bool) or not isinstance(no_mmap, bool) or not isinstance(mtp_supported, bool):
+            raise ValueError("vision, no_mmap, and mtp_supported must be true or false")
         if vision and not mmproj_path:
             raise ValueError("Vision requires a projector path")
+        mtp_draft_n_max = payload.get("mtp_draft_n_max", MTP_DEFAULT_DRAFT_N_MAX)
+        if not isinstance(mtp_draft_n_max, int) or isinstance(mtp_draft_n_max, bool) or not 1 <= mtp_draft_n_max <= 16:
+            raise ValueError("mtp_draft_n_max must be a whole number from 1 to 16")
+        server_build = payload.get("server_build")
+        if server_build in (None, "", "default"):
+            server_build = None
+        elif not isinstance(server_build, str) or not re.fullmatch(SERVER_BUILD_ID_PATTERN, server_build):
+            raise ValueError("server_build must be a configured llama.cpp build id")
 
         options = normalize_options(payload.get("defaults", {}))
         context = options.pop("context", 32768)
@@ -1432,6 +2240,14 @@ class ModelRegistry:
             }
             if mmproj_path:
                 model["mmproj_path"] = mmproj_path
+            if ple_path:
+                model["ple_path"] = ple_path
+            if server_build:
+                model["server_build"] = server_build
+            if mtp_supported:
+                model["mtp_supported"] = True
+                if mtp_draft_n_max != MTP_DEFAULT_DRAFT_N_MAX:
+                    model["mtp_draft_n_max"] = mtp_draft_n_max
             if preset:
                 model["preset_library_id"] = preset["id"]
                 model["preset_source_url"] = preset["source"]["url"]
@@ -1678,9 +2494,10 @@ class RecoveredProcess:
 
 
 class LaunchManager:
-    def __init__(self, config: dict, registry: ModelRegistry):
+    def __init__(self, config: dict, registry: ModelRegistry, on_active_change=None):
         self.config = config
         self.registry = registry
+        self.on_active_change = on_active_change
         self.lock = threading.RLock()
         self.process: subprocess.Popen | RecoveredProcess | None = None
         self.log_handle = None
@@ -1689,6 +2506,50 @@ class LaunchManager:
         self._last_discovery = 0.0
         self._last_external_port_check = 0.0
         self._recover_active_session()
+
+    def _notify_active_change(self, active_context: int | None) -> None:
+        callback = getattr(self, "on_active_change", None)
+        if callback is None:
+            return
+        try:
+            callback(active_context)
+        except Exception:
+            LOGGER.exception("Active-model change callback failed")
+
+    def server_builds(self) -> list[dict]:
+        default_executable = self.config["server"]["executable"]
+        builds = [{
+            "id": "default",
+            "label": "Default (Settings)",
+            "executable": default_executable,
+            "note": "",
+            "available": Path(default_executable).is_file(),
+        }]
+        for build_id, build in self.config.get("_server_builds", {}).items():
+            builds.append({"id": build_id, **build, "available": Path(build["executable"]).is_file()})
+        return builds
+
+    def known_executables(self) -> list[str]:
+        return [build["executable"] for build in self.server_builds()]
+
+    def is_known_executable(self, path: str) -> bool:
+        if not path:
+            return False
+        target = os.path.normcase(os.path.abspath(path))
+        return any(os.path.normcase(os.path.abspath(item)) == target for item in self.known_executables())
+
+    def executable_for(self, model: dict) -> tuple[str, str]:
+        build_id = model.get("server_build") or "default"
+        default_executable = self.config["server"]["executable"]
+        if build_id == "default":
+            return "default", default_executable
+        build = self.config.get("_server_builds", {}).get(build_id)
+        if not build:
+            raise ValueError(f"Unknown llama.cpp build '{build_id}' configured for {model['name']}")
+        executable = build["executable"]
+        if not Path(executable).is_file():
+            raise FileNotFoundError(f"llama.cpp build '{build['label']}' executable not found: {executable}")
+        return build_id, executable
 
     def _clear_active_session(self) -> None:
         ACTIVE_MODEL_PATH.unlink(missing_ok=True)
@@ -1700,7 +2561,7 @@ class LaunchManager:
         payload = {
             "version": 1,
             "server_port": int(self.config["server"]["port"]),
-            "executable": self.config["server"]["executable"],
+            "executable": (self.current or {}).get("executable") or self.config["server"]["executable"],
             "current": self.current,
         }
         temp_path = ACTIVE_MODEL_PATH.with_suffix(".json.tmp")
@@ -1732,7 +2593,6 @@ class LaunchManager:
                 raise ValueError("missing current process state")
             pid = int(current.get("pid", 0))
             server_port = int(self.config["server"]["port"])
-            expected_executable = self.config["server"]["executable"]
             saved_executable = str(saved.get("executable", ""))
             identity = {
                 "executable": current.get("process_executable"),
@@ -1741,8 +2601,7 @@ class LaunchManager:
             if (
                 saved.get("version") != 1
                 or int(saved.get("server_port", -1)) != server_port
-                or os.path.normcase(os.path.abspath(saved_executable))
-                != os.path.normcase(os.path.abspath(expected_executable))
+                or not self.is_known_executable(saved_executable)
                 or not current.get("owned")
                 or int(current.get("port", -1)) != server_port
                 or pid not in listener_pids(server_port)
@@ -1754,6 +2613,7 @@ class LaunchManager:
             self.current = current
             self._persist_active_session()
             LOGGER.info("Recovered managed llama-server: profile=%s pid=%s", current.get("id"), pid)
+            self._notify_active_change((current.get("resolved_options") or {}).get("context"))
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             LOGGER.warning("Discarding stale or unverifiable active-model state")
             self.process = None
@@ -1762,13 +2622,17 @@ class LaunchManager:
 
     def _restore_mayhem_process(self, current: dict, pid: int, source: str, *, owned: bool = False) -> bool:
         profile_id = current.get("id")
+        alias = current.get("alias")
         if profile_id is not None:
             try:
-                self.registry.resolve(profile_id)
+                model, _ = self.registry.resolve(profile_id)
+                alias = alias or model.get("alias")
             except KeyError:
                 return False
         restored = dict(current)
         restored.pop("status", None)
+        if alias:
+            restored["alias"] = alias
         restored["pid"] = pid
         restored["started_epoch"] = float(restored.get("started_epoch", time.time()))
         restored.setdefault(
@@ -1791,17 +2655,18 @@ class LaunchManager:
             source,
             owned,
         )
+        self._notify_active_change((restored.get("resolved_options") or {}).get("context"))
         return True
 
     def _recover_mayhem_session(self) -> None:
         server_port = int(self.config["server"]["port"])
-        expected_executable = self.config["server"]["executable"]
+        known_executables = self.known_executables()
         ports_by_pid = listening_ports_by_pid()
         llama_pids = set(llama_server_process_ids())
         verified = {
             pid
             for pid in llama_pids
-            if server_port in ports_by_pid.get(pid, []) and same_executable(pid, expected_executable)
+            if server_port in ports_by_pid.get(pid, []) and any(same_executable(pid, item) for item in known_executables)
         }
         if not llama_pids:
             self._clear_active_session()
@@ -1814,7 +2679,8 @@ class LaunchManager:
                 current = saved.get("current", {})
                 pid = int(current.get("pid", 0))
                 external = bool(current.get("external"))
-                process_valid = pid in llama_pids if external else pid in llama_pids and same_executable(pid, expected_executable)
+                saved_executable = str(saved.get("executable", ""))
+                process_valid = pid in llama_pids if external else pid in llama_pids and same_executable(pid, saved_executable)
                 identity = {
                     "executable": current.get("process_executable"),
                     "created": current.get("process_started_marker"),
@@ -1828,8 +2694,7 @@ class LaunchManager:
                 if (
                     saved.get("version") == 1
                     and int(saved.get("server_port", -1)) == server_port
-                    and os.path.normcase(os.path.abspath(str(saved.get("executable", ""))))
-                    == os.path.normcase(os.path.abspath(expected_executable))
+                    and self.is_known_executable(saved_executable)
                     and process_valid
                     and self._restore_mayhem_process(current, pid, "state", owned=safely_owned)
                 ):
@@ -1854,6 +2719,8 @@ class LaunchManager:
                     _, resolved, details = self.build_command(profile_id)
                 except (KeyError, FileNotFoundError, ValueError):
                     continue
+                if not same_executable(pid, details["executable"]):
+                    continue
                 model = details["model"]
                 profile = details["profile"]
                 candidates = sorted(
@@ -1873,12 +2740,16 @@ class LaunchManager:
                 current = {
                     "id": profile_id,
                     "model_id": model["id"],
+                    "alias": model["alias"],
                     "name": f"{model['name']} — {profile['name']}",
                     "group": model["name"],
                     "mode": profile["mode"],
                     "vision": resolved["vision"],
                     "pid": pid,
                     "port": server_port,
+                    "process_executable": details["executable"],
+                    "server_build": details["server_build"],
+                    "executable": details["executable"],
                     "started_at": datetime.fromtimestamp(started_epoch, timezone.utc).isoformat(),
                     "started_epoch": started_epoch,
                     "log_file": str(log_path) if log_path else None,
@@ -1936,6 +2807,7 @@ class LaunchManager:
         self.process = None
         self.current = None
         self._clear_active_session()
+        self._notify_active_change(None)
 
     def _refresh_external_port_locked(self) -> None:
         if not self.config.get("llama_mayhem", False) or not self.current or not self.current.get("external"):
@@ -1998,6 +2870,9 @@ class LaunchManager:
         model, profile = self.registry.resolve(profile_id)
         options = normalize_options(custom_options)
         vision = options.get("vision", profile["vision"])
+        mtp = options.get("mtp", profile.get("mtp", False))
+        if mtp and not model.get("mtp_supported"):
+            raise ValueError(f"{model['name']} has no MTP head; MTP speculative decoding cannot be enabled")
         context = options.get("context", profile.get("context", model["context"]))
         sampling = dict(profile["sampling"])
         for key in SAMPLING_KEYS:
@@ -2015,6 +2890,11 @@ class LaunchManager:
             mmproj = Path(model.get("mmproj_path", ""))
             if not mmproj.is_file():
                 raise FileNotFoundError(f"Projector not found: {mmproj}")
+        ple_path = model.get("ple_path") or ""
+        if ple_path:
+            ple_file = Path(ple_path)
+            if not ple_file.is_file():
+                raise FileNotFoundError(f"N-gram / PLE shard not found: {ple_file}")
 
         server = self.config["server"]
         performance = performance_defaults(server)
@@ -2024,9 +2904,17 @@ class LaunchManager:
                 performance[key] = options[key]
         if performance["ubatch_size"] > performance["batch_size"]:
             raise ValueError("ubatch_size cannot be greater than batch_size")
-        command = [server["executable"], "--model", str(model_path)]
+        server_build, executable = self.executable_for(model)
+        command = [executable, "--model", str(model_path)]
         if vision:
             command.extend(("--mmproj", model["mmproj_path"]))
+        extra_command_args = [
+            *server.get("extra_args", []),
+            *model.get("extra_args", []),
+            *profile.get("extra_args", []),
+        ]
+        if ple_path and "--ple" not in extra_command_args:
+            command.extend(("--ple", ple_path))
         command.extend((
             "--alias", model["alias"],
             "--host", server["host"],
@@ -2061,12 +2949,23 @@ class LaunchManager:
         elif generation["reasoning_preserve"] == "off":
             command.append("--no-reasoning-preserve")
         if profile.get("no_mmap"):
-            command.append("--no-mmap")
+            command.extend(no_mmap_args(executable))
+        if mtp:
+            command.extend((
+                "--spec-type", "draft-mtp",
+                "--spec-draft-n-max", str(model.get("mtp_draft_n_max", MTP_DEFAULT_DRAFT_N_MAX)),
+            ))
         command.extend(server.get("extra_args", []))
         command.extend(model.get("extra_args", []))
         command.extend(profile.get("extra_args", []))
-        resolved = {"vision": vision, "context": context, **sampling, "generation": generation, "performance": performance}
-        return command, resolved, {"model": model, "profile": profile, "custom": options}
+        resolved = {"vision": vision, "mtp": mtp, "context": context, **sampling, "generation": generation, "performance": performance}
+        return command, resolved, {
+            "model": model,
+            "profile": profile,
+            "custom": options,
+            "server_build": server_build,
+            "executable": executable,
+        }
 
     def launch(self, profile_id: str, custom_options=None) -> dict:
         with self.lock:
@@ -2086,7 +2985,7 @@ class LaunchManager:
             environment = os.environ.copy()
             environment.update(self.config.get("environment", {}))
             environment.update(model.get("environment", {}))
-            working_directory = str(Path(self.config["server"]["executable"]).parent)
+            working_directory = str(Path(details["executable"]).parent)
             display_command = subprocess.list2cmdline(command)
             argument_lines = "\n".join(
                 f"  [{index:02d}] {subprocess.list2cmdline([argument])}"
@@ -2095,6 +2994,7 @@ class LaunchManager:
             launch_header = (
                 "=== Launchpad launch details ===\n"
                 f"Profile: {model['name']} - {profile['name']}\n"
+                f"llama.cpp build: {details['server_build']}\n"
                 f"Working directory: {working_directory}\n"
                 f"Command: {display_command}\n"
                 "Arguments passed to llama-server:\n"
@@ -2123,13 +3023,16 @@ class LaunchManager:
             self.current = {
                 "id": profile_id,
                 "model_id": model["id"],
+                "alias": model["alias"],
                 "name": f"{model['name']} — {profile['name']}",
                 "group": model["name"],
                 "mode": profile["mode"],
                 "vision": resolved["vision"],
                 "pid": process.pid,
-                "process_executable": self.config["server"]["executable"],
+                "process_executable": details["executable"],
                 "process_started_marker": process_creation_marker(process.pid),
+                "server_build": details["server_build"],
+                "executable": details["executable"],
                 "port": server_port,
                 "started_at": utc_now(),
                 "started_epoch": time.time(),
@@ -2141,6 +3044,7 @@ class LaunchManager:
             }
             self._persist_active_session()
             LOGGER.info("Started profile=%s pid=%s command=%r", profile_id, process.pid, command)
+            self._notify_active_change(resolved["context"])
             return self.status()
 
     def stop(self) -> dict:
@@ -2193,7 +3097,26 @@ class LaunchManager:
             self.process = None
             self.current = None
             self._clear_active_session()
+            self._notify_active_change(None)
             return {"status": "idle", "last": self.last}
+
+    def restart_current(self) -> dict:
+        with self.lock:
+            self._refresh_locked()
+            if self.process is None or not self.current:
+                raise RuntimeError("No model is running")
+            if self.current.get("external") or not self.current.get("id"):
+                raise RuntimeError("Cannot restart an externally launched llama-server; stop it and launch a Launchpad profile instead")
+            profile_id = str(self.current["id"])
+            custom_options = copy.deepcopy(self.current.get("custom_options") or {})
+            LOGGER.info("Restarting profile=%s", profile_id)
+            self.stop()
+            server_port = int(self.config["server"]["port"])
+            for _ in range(12):
+                if not is_port_listening(server_port):
+                    break
+                time.sleep(0.25)
+            return self.launch(profile_id, custom_options)
 
     def recent_log(self, line_count: int) -> dict:
         with self.lock:
@@ -2345,6 +3268,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "vane_enabled": self.server.config["vane_enabled"],
                 "vane_url": self.server.config["vane_url"],
                 "performance_defaults": performance_defaults(self.server.config["server"]),
+                "server_builds": [
+                    {key: build[key] for key in ("id", "label", "note", "available")}
+                    for build in self.server.manager.server_builds()
+                ],
                 "cache_types": CACHE_TYPES,
                 "self_contained": True,
                 "local_file_picker": os.name == "nt" and self._client_is_local_machine(),
@@ -2362,6 +3289,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "vane_url": self.server.config["vane_url"],
                 "llama_server_executable": self.server.config["server"]["executable"],
                 "llama_mayhem": self.server.config["llama_mayhem"],
+                "opencode_sync": self.server.config.get("opencode_sync", False),
+                "opencode_config_path": self.server.config.get("opencode_config_path", ""),
+                "opencode_app_path": self.server.config.get("opencode_app_path", ""),
                 "settings_file": str(SETTINGS_PATH),
             })
             return
@@ -2370,6 +3300,58 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if route == "/api/resources":
             self._json(HTTPStatus.OK, system_resources())
+            return
+        if route == "/api/advisor":
+            query = parse_qs(parsed.query)
+            try:
+                params_b = float(query.get("params_b", ["9.0"])[0])
+                raw_active = (query.get("active_params_b", [""])[0] or "").strip()
+                active_params_b = float(raw_active) if raw_active else None
+                context_tokens = int(query.get("context", ["32768"])[0])
+            except ValueError:
+                self._error(HTTPStatus.BAD_REQUEST, "Advisor parameters must be numeric")
+                return
+            hardware = detect_hardware_profile(self.server.config["server"]["executable"])
+            recommendations = recommend_quants_for_system(
+                hardware.get("vram_total_mib"),
+                hardware.get("ram_total_mib"),
+                params_b=params_b,
+                active_params_b=active_params_b,
+                context_tokens=context_tokens,
+            )
+            self._json(HTTPStatus.OK, {
+                "hardware": hardware,
+                "recommendations": recommendations,
+                "guide": sourcing_guide_payload(),
+            })
+            return
+        if route == "/api/inspect-gguf":
+            query = parse_qs(parsed.query)
+            model_path = query.get("model_path", [""])[0].strip()
+            mmproj_path = query.get("mmproj_path", [""])[0].strip()
+            ple_path = query.get("ple_path", [""])[0].strip()
+            if not model_path or len(model_path) > 1000 or len(mmproj_path) > 1000 or len(ple_path) > 1000:
+                self._error(HTTPStatus.BAD_REQUEST, "A valid model_path is required")
+                return
+            resources = system_resources()
+            ram = resources.get("ram")
+            vram = resources.get("vram")
+            if vram is None:
+                hardware = detect_hardware_profile(self.server.config["server"]["executable"])
+            else:
+                hardware = {
+                    "ram_total_mib": ram["total_mib"] if ram else None,
+                    "vram_total_mib": vram["total_mib"],
+                }
+            try:
+                inspection = inspect_gguf_target(model_path, mmproj_path, ple_path, hardware=hardware)
+            except FileNotFoundError as exc:
+                self._error(HTTPStatus.NOT_FOUND, str(exc))
+                return
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._json(HTTPStatus.OK, inspection)
             return
         if route == "/api/preset-library/match":
             query = parse_qs(parsed.query)
@@ -2432,6 +3414,25 @@ class RequestHandler(BaseHTTPRequestHandler):
                 llama_mayhem = body.get("llama_mayhem")
                 if not isinstance(llama_mayhem, bool):
                     raise ValueError("llama_mayhem must be true or false")
+                opencode_sync = body.get("opencode_sync", self.server.config.get("opencode_sync", False))
+                if not isinstance(opencode_sync, bool):
+                    raise ValueError("opencode_sync must be true or false")
+                opencode_config_path = normalize_optional_path(
+                    body.get("opencode_config_path", self.server.config.get("opencode_config_path", "")),
+                    "OpenCode config",
+                )
+                opencode_app_path = normalize_optional_path(
+                    body.get("opencode_app_path", self.server.config.get("opencode_app_path", "")),
+                    "OpenCode desktop app",
+                )
+                opencode_parsed = load_opencode_settings(
+                    None,
+                    {
+                        "opencode_sync": opencode_sync,
+                        "opencode_config_path": opencode_config_path,
+                        "opencode_app_path": opencode_app_path,
+                    },
+                )
                 settings = {
                     "openwebui_enabled": openwebui_enabled,
                     "openwebui_root": normalize_service_root(body.get("openwebui_root"), "OpenWebUI"),
@@ -2443,6 +3444,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "vane_url": normalize_service_url(body.get("vane_url"), "Vane"),
                     "llama_server_executable": validate_server_executable(body.get("llama_server_executable")),
                     "llama_mayhem": llama_mayhem,
+                    "opencode_sync": opencode_sync,
+                    "opencode_config_path": opencode_config_path,
+                    "opencode_app_path": opencode_app_path,
                 }
                 with self.server.settings_lock:
                     persist_user_settings(settings)
@@ -2455,8 +3459,28 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.server.config["vane_enabled"] = settings["vane_enabled"]
                     self.server.config["vane_url"] = settings["vane_url"]
                     self.server.config["server"]["executable"] = settings["llama_server_executable"]
+                    self.server.config["opencode_sync"] = settings["opencode_sync"]
+                    self.server.config["opencode_config_path"] = settings["opencode_config_path"]
+                    self.server.config["opencode_app_path"] = settings["opencode_app_path"]
+                    self.server.config["_opencode"] = opencode_parsed
                     self.server.manager.set_llama_mayhem(settings["llama_mayhem"])
-                LOGGER.info("Updated user settings: openwebui_enabled=%s openwebui_root=%s openwebui=%s openterminal=%s librechat_root=%s librechat=%s vane_enabled=%s vane=%s executable=%s llama_mayhem=%s", settings["openwebui_enabled"], settings["openwebui_root"], settings["openwebui_url"], settings["openterminal_url"], settings["librechat_root"], settings["librechat_url"], settings["vane_enabled"], settings["vane_url"], settings["llama_server_executable"], settings["llama_mayhem"])
+                if opencode_parsed and opencode_parsed.get("sync"):
+                    try:
+                        current_status = self.server.manager.status()
+                        active_ctx = (
+                            (current_status.get("resolved_options") or {}).get("context")
+                            if current_status.get("status") == "running"
+                            else None
+                        )
+                        sync_opencode_config(
+                            opencode_parsed,
+                            self.server.registry.data.get("models", []),
+                            int(self.server.config["server"]["port"]),
+                            active_context=active_ctx,
+                        )
+                    except Exception:
+                        LOGGER.exception("OpenCode sync after settings save failed")
+                LOGGER.info("Updated user settings: openwebui_enabled=%s openwebui_root=%s openwebui=%s openterminal=%s librechat_root=%s librechat=%s vane_enabled=%s vane=%s executable=%s llama_mayhem=%s opencode_sync=%s", settings["openwebui_enabled"], settings["openwebui_root"], settings["openwebui_url"], settings["openterminal_url"], settings["librechat_root"], settings["librechat_url"], settings["vane_enabled"], settings["vane_url"], settings["llama_server_executable"], settings["llama_mayhem"], settings["opencode_sync"])
                 self._json(HTTPStatus.OK, {**settings, "settings_file": str(SETTINGS_PATH)})
                 return
             if route == "/api/launch":
@@ -2468,26 +3492,36 @@ class RequestHandler(BaseHTTPRequestHandler):
             if route == "/api/stop":
                 self._json(HTTPStatus.OK, self.server.manager.stop())
                 return
+            if route == "/api/restart":
+                self._json(HTTPStatus.ACCEPTED, self.server.manager.restart_current())
+                return
             if route == "/api/file-picker":
                 if not self._client_is_local_machine():
                     self._error(HTTPStatus.FORBIDDEN, "The native file picker is available only on the Launchpad computer")
                     return
                 kind = body.get("kind")
-                if kind not in {"model", "projector"}:
-                    raise ValueError("kind must be model or projector")
+                if kind not in {"model", "projector", "ple"}:
+                    raise ValueError("kind must be model, projector, or ple")
                 initial_path = body.get("initial_path", "")
                 if not isinstance(initial_path, str) or len(initial_path) > 1000:
                     raise ValueError("initial_path is invalid")
-                title = "Choose model GGUF" if kind == "model" else "Choose projector GGUF"
+                titles = {
+                    "model": "Choose model GGUF",
+                    "projector": "Choose projector GGUF",
+                    "ple": "Choose N-gram / PLE shard GGUF",
+                }
                 with self.server.file_picker_lock:
                     path = choose_gguf_file(
                         initial_path,
                         registered_model_directory(self.server.registry),
-                        title,
+                        titles[kind],
                     )
                 self._json(HTTPStatus.OK, {"path": path})
                 return
             if route == "/api/models":
+                requested_build = (body.get("server_build") or "default") if isinstance(body, dict) else "default"
+                if requested_build != "default" and requested_build not in self.server.config.get("_server_builds", {}):
+                    raise ValueError(f"Unknown llama.cpp build: {requested_build}")
                 item = self.server.registry.add_model(body)
                 self._json(HTTPStatus.CREATED, {"model": item, "catalog": self.server.registry.catalog()})
                 return
@@ -2495,6 +3529,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if self.server.manager.status()["status"] == "running":
                     raise RuntimeError("Stop the running model before removing launcher entries")
                 item = self.server.registry.remove_model(body.get("id"))
+                self._json(HTTPStatus.OK, {"model": item, "catalog": self.server.registry.catalog()})
+                return
+            if route == "/api/models/build":
+                if self.server.manager.status()["status"] == "running":
+                    raise RuntimeError("Stop the running model before changing a llama.cpp build")
+                build_id = body.get("server_build")
+                if build_id != "default" and build_id not in self.server.config.get("_server_builds", {}):
+                    raise ValueError(f"Unknown llama.cpp build: {build_id}")
+                item = self.server.registry.update_model_build(body.get("id"), build_id)
                 self._json(HTTPStatus.OK, {"model": item, "catalog": self.server.registry.catalog()})
                 return
             if route == "/api/models/group":
@@ -2589,6 +3632,9 @@ class WindowsTrayIcon:
     NIF_ICON = 0x00000002
     NIF_TIP = 0x00000004
     MF_STRING = 0x00000000
+    MF_GRAYED = 0x00000001
+    MF_CHECKED = 0x00000008
+    MF_POPUP = 0x00000010
     MF_SEPARATOR = 0x00000800
     TPM_RIGHTBUTTON = 0x0002
     TPM_BOTTOMALIGN = 0x0020
@@ -2598,12 +3644,42 @@ class WindowsTrayIcon:
     CMD_OPEN = 1001
     CMD_STOP = 1002
     CMD_QUIT = 1003
+    CMD_OPENCODE = 1004
+    CMD_RESTART = 1005
+    CMD_OPEN_API = 1006
+    CMD_COPY_API_URL = 1007
+    CMD_COPY_ALIAS = 1008
+    CMD_LAUNCH_BASE = 2000
+    CMD_SERVICE_BASE = 3000
 
-    def __init__(self, url: str, icon_path: Path, on_stop, on_quit) -> None:
+    def __init__(
+        self,
+        url: str,
+        icon_path: Path,
+        on_stop,
+        on_quit,
+        get_menu_state=None,
+        on_launch=None,
+        on_restart=None,
+        on_copy_text=None,
+        on_service_action=None,
+        on_open_opencode=None,
+    ) -> None:
         self.url = url
         self.icon_path = icon_path
         self.on_stop = on_stop
         self.on_quit = on_quit
+        self.get_menu_state = get_menu_state
+        self.on_launch = on_launch
+        self.on_restart = on_restart
+        self.on_copy_text = on_copy_text
+        self.on_service_action = on_service_action
+        self.on_open_opencode = on_open_opencode
+        self._launch_commands: dict[int, str] = {}
+        self._service_commands: dict[int, tuple] = {}
+        self._active_api_open_url = ""
+        self._active_api_copy_url = ""
+        self._active_alias = ""
         self.thread: threading.Thread | None = None
         self.ready = threading.Event()
         self.hwnd = None
@@ -2627,14 +3703,223 @@ class WindowsTrayIcon:
             ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self.notify_data))
             self.notify_data = None
 
+    def _prepare_menu_data(self, state: dict) -> dict:
+        running = bool(state.get("running"))
+        running_port = state.get("running_port") if running else None
+        self._launch_commands = {}
+        self._service_commands = {}
+        self._active_api_open_url = f"http://127.0.0.1:{running_port}/v1/models" if running_port else ""
+        self._active_api_copy_url = f"http://127.0.0.1:{running_port}/v1" if running_port else ""
+        self._active_alias = str(state.get("running_alias") or "").strip() if running else ""
+
+        next_launch_id = self.CMD_LAUNCH_BASE
+        model_groups = []
+        for model in state.get("models") or []:
+            profiles = model.get("profiles") or []
+            if not profiles:
+                continue
+            profile_entries = []
+            for profile in profiles:
+                cmd_id = next_launch_id
+                next_launch_id += 1
+                self._launch_commands[cmd_id] = profile["id"]
+                profile_entries.append({
+                    "id": profile["id"],
+                    "name": str(profile["name"])[:120],
+                    "cmd_id": cmd_id,
+                    "checked": profile["id"] == state.get("running_profile_id"),
+                })
+            model_groups.append({"name": str(model["name"])[:120], "profiles": profile_entries})
+
+        next_service_id = self.CMD_SERVICE_BASE
+        service_groups = []
+        for service in state.get("services") or []:
+            open_url = str(service.get("open_url") or "")
+            open_cmd = next_service_id
+            next_service_id += 1
+            if open_url:
+                self._service_commands[open_cmd] = ("open", open_url)
+            actions = []
+            if self.on_service_action is not None and service.get("controllable"):
+                for action, label_text, enabled_key in (
+                    ("start", "Start", "can_start"),
+                    ("stop", "Stop", "can_stop"),
+                    ("restart", "Restart", "can_restart"),
+                ):
+                    cmd_id = next_service_id
+                    next_service_id += 1
+                    self._service_commands[cmd_id] = ("service", service["id"], action)
+                    actions.append({
+                        "cmd_id": cmd_id,
+                        "label": label_text,
+                        "enabled": bool(service.get(enabled_key)),
+                    })
+            service_groups.append({
+                "id": service["id"],
+                "label": f"{service['name']} ({'Live' if service.get('live') else 'Stopped'})"[:120],
+                "open_cmd": open_cmd,
+                "can_open": bool(open_url),
+                "actions": actions,
+            })
+
+        return {
+            "running": running,
+            "running_name": str(state.get("running_name") or "llama-server"),
+            "external": bool(state.get("external")),
+            "can_stop": bool(state.get("can_stop", True)),
+            "model_groups": model_groups,
+            "service_groups": service_groups,
+        }
+
+    def _handle_command(self, command: int) -> bool:
+        if command == self.CMD_OPEN:
+            webbrowser.open(self.url)
+            return True
+        if command == self.CMD_STOP:
+            threading.Thread(target=self.on_stop, name="launchpad-stop-model", daemon=True).start()
+            return True
+        if command == self.CMD_RESTART and self.on_restart is not None:
+            threading.Thread(target=self.on_restart, name="launchpad-restart-model", daemon=True).start()
+            return True
+        if command == self.CMD_OPEN_API and self._active_api_open_url:
+            webbrowser.open(self._active_api_open_url)
+            return True
+        if command == self.CMD_COPY_API_URL and self._active_api_copy_url and self.on_copy_text is not None:
+            threading.Thread(
+                target=self.on_copy_text,
+                args=(self._active_api_copy_url,),
+                name="launchpad-copy-api-url",
+                daemon=True,
+            ).start()
+            return True
+        if command == self.CMD_COPY_ALIAS and self._active_alias and self.on_copy_text is not None:
+            threading.Thread(
+                target=self.on_copy_text,
+                args=(self._active_alias,),
+                name="launchpad-copy-alias",
+                daemon=True,
+            ).start()
+            return True
+        if command == self.CMD_OPENCODE and self.on_open_opencode is not None:
+            threading.Thread(target=self.on_open_opencode, name="launchpad-opencode", daemon=True).start()
+            return True
+        if command in self._launch_commands and self.on_launch is not None:
+            profile_id = self._launch_commands[command]
+            threading.Thread(
+                target=self.on_launch,
+                args=(profile_id,),
+                name="launchpad-launch-model",
+                daemon=True,
+            ).start()
+            return True
+        if command in self._service_commands:
+            spec = self._service_commands[command]
+            if spec[0] == "open":
+                webbrowser.open(spec[1])
+                return True
+            if spec[0] == "service" and self.on_service_action is not None:
+                _, service_id, action = spec
+                threading.Thread(
+                    target=self.on_service_action,
+                    args=(service_id, action),
+                    name=f"launchpad-service-{service_id}-{action}",
+                    daemon=True,
+                ).start()
+                return True
+        return False
+
     def _show_menu(self) -> None:
         user32 = ctypes.windll.user32
         menu = user32.CreatePopupMenu()
         if not menu:
             return
         try:
+            state = {}
+            if self.get_menu_state is not None:
+                try:
+                    state = self.get_menu_state() or {}
+                except Exception:
+                    LOGGER.exception("Unable to read tray menu state")
+            prepared = self._prepare_menu_data(state)
+            running = prepared["running"]
+            if running:
+                label = f"Running: {prepared['running_name']}"
+                user32.AppendMenuW(menu, self.MF_STRING | self.MF_GRAYED, 0, label[:120])
+                user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, self.MF_STRING, self.CMD_OPEN, "Open Launchpad")
-            user32.AppendMenuW(menu, self.MF_STRING, self.CMD_STOP, "Stop server")
+            if prepared["model_groups"] and self.on_launch is not None:
+                launch_menu = user32.CreatePopupMenu()
+                for model in prepared["model_groups"]:
+                    model_menu = user32.CreatePopupMenu()
+                    for profile in model["profiles"]:
+                        flags = self.MF_STRING
+                        if running:
+                            flags |= self.MF_GRAYED
+                        if profile["checked"]:
+                            flags |= self.MF_CHECKED
+                        user32.AppendMenuW(model_menu, flags, profile["cmd_id"], profile["name"])
+                    user32.AppendMenuW(launch_menu, self.MF_POPUP, model_menu, model["name"])
+                user32.AppendMenuW(
+                    menu,
+                    self.MF_POPUP | (self.MF_GRAYED if running else 0),
+                    launch_menu,
+                    "Launch model (stop the running one first)" if running else "Launch model",
+                )
+            if running:
+                if self.on_restart is not None:
+                    restart_enabled = prepared["can_stop"] and not prepared["external"]
+                    user32.AppendMenuW(
+                        menu,
+                        self.MF_STRING | (0 if restart_enabled else self.MF_GRAYED),
+                        self.CMD_RESTART,
+                        "Restart active model",
+                    )
+                user32.AppendMenuW(
+                    menu,
+                    self.MF_STRING | (0 if prepared["can_stop"] else self.MF_GRAYED),
+                    self.CMD_STOP,
+                    "Stop server",
+                )
+                if self._active_api_open_url:
+                    user32.AppendMenuW(menu, self.MF_STRING, self.CMD_OPEN_API, "Open API endpoint")
+                    if self.on_copy_text is not None:
+                        user32.AppendMenuW(menu, self.MF_STRING, self.CMD_COPY_API_URL, "Copy API URL")
+                if self._active_alias and self.on_copy_text is not None:
+                    user32.AppendMenuW(
+                        menu,
+                        self.MF_STRING,
+                        self.CMD_COPY_ALIAS,
+                        f"Copy model alias ({self._active_alias})"[:120],
+                    )
+            else:
+                user32.AppendMenuW(menu, self.MF_STRING | self.MF_GRAYED, self.CMD_STOP, "Stop server")
+
+            if prepared["service_groups"]:
+                services_menu = user32.CreatePopupMenu()
+                for service in prepared["service_groups"]:
+                    svc_menu = user32.CreatePopupMenu()
+                    user32.AppendMenuW(
+                        svc_menu,
+                        self.MF_STRING | (0 if service["can_open"] else self.MF_GRAYED),
+                        service["open_cmd"],
+                        "Open",
+                    )
+                    if service["actions"]:
+                        user32.AppendMenuW(svc_menu, self.MF_SEPARATOR, 0, None)
+                        for action in service["actions"]:
+                            user32.AppendMenuW(
+                                svc_menu,
+                                self.MF_STRING | (0 if action["enabled"] else self.MF_GRAYED),
+                                action["cmd_id"],
+                                action["label"],
+                            )
+                    user32.AppendMenuW(services_menu, self.MF_POPUP, svc_menu, service["label"])
+                user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(menu, self.MF_POPUP, services_menu, "Connected services")
+
+            if self.on_open_opencode is not None:
+                user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(menu, self.MF_STRING, self.CMD_OPENCODE, "Open OpenCode")
             user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, self.MF_STRING, self.CMD_QUIT, "Quit")
             point = wintypes.POINT()
@@ -2730,20 +4015,12 @@ class WindowsTrayIcon:
                     return 0
                 if message == self.WM_COMMAND:
                     command = int(wparam) & 0xFFFF
-                    if command == self.CMD_OPEN:
-                        webbrowser.open(self.url)
-                        return 0
-                    if command == self.CMD_STOP:
-                        threading.Thread(
-                            target=self.on_stop,
-                            name="launchpad-stop-model",
-                            daemon=True,
-                        ).start()
-                        return 0
                     if command == self.CMD_QUIT:
                         self._remove_icon()
                         threading.Thread(target=self.on_quit, name="launchpad-quit", daemon=True).start()
                         user32.DestroyWindow(hwnd)
+                        return 0
+                    if self._handle_command(command):
                         return 0
                 if message == self.WM_CLOSE:
                     self._remove_icon()
@@ -2856,7 +4133,32 @@ def run() -> None:
         webbrowser.open(f"http://127.0.0.1:{port}/")
         return
     atexit.register(release_single_instance, mutex_handle)
-    manager = LaunchManager(config, registry)
+
+    def sync_opencode_for_context(active_context: int | None) -> None:
+        sync_opencode_config(
+            config.get("_opencode"),
+            registry.data.get("models", []),
+            int(config["server"]["port"]),
+            active_context=active_context,
+        )
+
+    manager = LaunchManager(config, registry, on_active_change=sync_opencode_for_context)
+
+    def sync_opencode() -> None:
+        status = manager.status()
+        active_context = (
+            (status.get("resolved_options") or {}).get("context")
+            if status.get("status") == "running"
+            else None
+        )
+        sync_opencode_for_context(active_context)
+
+    registry.on_change = sync_opencode
+    try:
+        sync_opencode()
+    except Exception:
+        LOGGER.exception("Initial OpenCode sync failed")
+
     server = LauncherHTTPServer((host, port), RequestHandler, config, registry, manager, secrets.token_urlsafe(32))
     tray = None
     if os.name == "nt":
@@ -2864,16 +4166,70 @@ def run() -> None:
             LOGGER.info("Stop-model requested from Windows tray")
             stop_model_from_tray(manager)
 
+        def restart_from_tray() -> None:
+            LOGGER.info("Restart-model requested from Windows tray")
+            try:
+                manager.restart_current()
+            except Exception:
+                LOGGER.exception("Unable to restart model from Windows tray")
+
         def quit_from_tray() -> None:
             LOGGER.info("Quit requested from Windows tray")
             stop_manager_if_running(manager)
             server.shutdown()
+
+        def tray_menu_state() -> dict:
+            status = manager.status()
+            running = status.get("status") == "running"
+            llama_mayhem = bool(config.get("llama_mayhem", False))
+            return {
+                "running": running,
+                "running_profile_id": status.get("id"),
+                "running_name": status.get("name"),
+                "running_alias": status.get("alias"),
+                "running_port": status.get("port") or int(config["server"]["port"]) if running else None,
+                "external": bool(status.get("external")),
+                "can_stop": bool(llama_mayhem or status.get("owned")),
+                "models": registry.launch_menu(),
+                "services": fast_tray_service_status(config),
+            }
+
+        def launch_from_tray(profile_id: str) -> None:
+            LOGGER.info("Launch requested from Windows tray: profile=%s", profile_id)
+            try:
+                manager.launch(profile_id)
+            except Exception:
+                LOGGER.exception("Unable to launch profile from Windows tray: %s", profile_id)
+
+        def service_action_from_tray(service_id: str, action: str) -> None:
+            LOGGER.info("Service action requested from Windows tray: service=%s action=%s", service_id, action)
+            try:
+                with server.service_lock:
+                    control_service(config, service_id, action)
+            except Exception:
+                LOGGER.exception("Unable to %s service %s from Windows tray", action, service_id)
+
+        open_opencode = None
+        opencode_settings = config.get("_opencode") or {}
+        if opencode_settings.get("app") and Path(opencode_settings["app"]).is_file():
+            def open_opencode() -> None:
+                LOGGER.info("Opening OpenCode from Windows tray")
+                try:
+                    os.startfile(opencode_settings["app"])  # noqa: S606 - user-configured local app
+                except Exception:
+                    LOGGER.exception("Unable to open OpenCode")
 
         tray = WindowsTrayIcon(
             f"http://127.0.0.1:{port}/",
             STATIC_DIR / "launchpad.ico",
             stop_from_tray,
             quit_from_tray,
+            get_menu_state=tray_menu_state,
+            on_launch=launch_from_tray,
+            on_restart=restart_from_tray,
+            on_copy_text=copy_text_to_clipboard,
+            on_service_action=service_action_from_tray,
+            on_open_opencode=open_opencode,
         )
         tray.start()
     PID_PATH.write_text(str(os.getpid()), encoding="ascii")
