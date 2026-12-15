@@ -112,7 +112,7 @@
           <p>Optional integration that keeps OpenCode's <code>launchpad</code> provider and active <code>launchpad/current</code> context limit in sync with your registered and loaded models.</p>
           <label class="settings-service-toggle">
             <input id="settings-opencode-sync" name="opencode_sync" type="checkbox">
-            <span><strong>Sync Launchpad models to OpenCode</strong><small>Refreshes <code>opencode.json</code> / <code>opencode.jsonc</code> when models change or load (commented JSONC files are left untouched).</small></span>
+            <span><strong>Sync Launchpad models to OpenCode</strong><small>Refreshes the <code>launchpad</code> provider in <code>opencode.json</code> / <code>opencode.jsonc</code> when models change or load while preserving user comments and trailing commas.</small></span>
           </label>
           <div class="settings-field-stack">
             <label>OpenCode config file (optional when sync is off)

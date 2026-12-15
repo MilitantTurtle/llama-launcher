@@ -730,7 +730,7 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=3)
 
-    def test_opencode_sync_tracks_active_or_max_context_and_respects_comments(self) -> None:
+    def test_opencode_sync_tracks_active_or_max_context_and_preserves_jsonc_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             oc_path = Path(tmp) / "opencode.json"
             oc_path.write_text(json.dumps({"model": "launchpad/current", "provider": {"other": {"name": "Keep"}}}), encoding="utf-8")
@@ -751,10 +751,59 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
             self.assertTrue(oc_path.with_name("opencode.json.launchpad-original").is_file())
 
             jsonc_path = Path(tmp) / "opencode.jsonc"
-            raw_jsonc = "// User comment\n{\"provider\": {}}\n"
+            raw_jsonc = (
+                "// User top comment\n"
+                "{\n"
+                "  /* Block { \"ignored\": true } comment */\n"
+                "  \"model\": \"launchpad/current\",\n"
+                "  \"provider\": {\n"
+                "    \"other\": {\n"
+                "      \"name\": \"Keep\",\n"
+                "      \"baseURL\": \"https://example.com//v1\", // url with slashes\n"
+                "    }, // keep other provider trailing comma\n"
+                "  },\n"
+                "}\n"
+            )
             jsonc_path.write_text(raw_jsonc, encoding="utf-8")
-            self.assertFalse(app.sync_opencode_config({"sync": True, "config_path": jsonc_path, "app": ""}, models, 8000))
-            self.assertEqual(jsonc_path.read_text(encoding="utf-8"), raw_jsonc)
+            jsonc_cfg = {"sync": True, "config_path": jsonc_path, "app": ""}
+            self.assertTrue(app.sync_opencode_config(jsonc_cfg, models, 8000))
+            synced_jsonc = jsonc_path.read_text(encoding="utf-8")
+            self.assertIn("// User top comment", synced_jsonc)
+            self.assertIn("/* Block { \"ignored\": true } comment */", synced_jsonc)
+            self.assertIn("// keep other provider trailing comma", synced_jsonc)
+            self.assertIn("// url with slashes", synced_jsonc)
+            parsed_jsonc = json.loads(app.strip_jsonc(synced_jsonc)[0])
+            self.assertEqual(parsed_jsonc["provider"]["other"]["baseURL"], "https://example.com//v1")
+            self.assertEqual(parsed_jsonc["provider"]["launchpad"]["models"]["current"]["limit"], {"context": 65536, "output": 32768})
+            self.assertFalse(app.sync_opencode_config(jsonc_cfg, models, 8000))
+
+            # Updating existing launchpad section in JSONC preserves comments while updating active context
+            self.assertTrue(app.sync_opencode_config(jsonc_cfg, models, 8000, active_context=32768))
+            updated_jsonc = jsonc_path.read_text(encoding="utf-8")
+            self.assertIn("// keep other provider trailing comma", updated_jsonc)
+            parsed_updated = json.loads(app.strip_jsonc(updated_jsonc)[0])
+            self.assertEqual(parsed_updated["provider"]["launchpad"]["models"]["current"]["limit"], {"context": 32768, "output": 16384})
+
+            # Missing provider key + CRLF + comment on same line without comma yet
+            no_provider_jsonc = Path(tmp) / "no-provider.jsonc"
+            crlf_raw = "// header\r\n{\r\n  \"model\": \"launchpad/current\" // inline note\r\n}\r\n"
+            with no_provider_jsonc.open("w", encoding="utf-8", newline="") as handle:
+                handle.write(crlf_raw)
+            self.assertTrue(app.sync_opencode_config({"sync": True, "config_path": no_provider_jsonc, "app": ""}, models, 8000))
+            with no_provider_jsonc.open("r", encoding="utf-8", newline="") as handle:
+                crlf_synced = handle.read()
+            self.assertIn("\r\n", crlf_synced)
+            self.assertIn("// header\r\n", crlf_synced)
+            self.assertIn(", // inline note", crlf_synced)
+            parsed_crlf = json.loads(app.strip_jsonc(crlf_synced)[0])
+            self.assertEqual(parsed_crlf["provider"]["launchpad"]["models"]["current"]["limit"], {"context": 65536, "output": 32768})
+
+            # Malformed JSONC is skipped safely without overwriting
+            bad_jsonc = Path(tmp) / "broken.jsonc"
+            bad_raw = "// broken comment\n{not valid\n"
+            bad_jsonc.write_text(bad_raw, encoding="utf-8")
+            self.assertFalse(app.sync_opencode_config({"sync": True, "config_path": bad_jsonc, "app": ""}, models, 8000))
+            self.assertEqual(bad_jsonc.read_text(encoding="utf-8"), bad_raw)
 
     def test_save_setup_updates_existing_settings_and_opencode_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -845,6 +894,118 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
         self.assertEqual(copied, ["http://127.0.0.1:8000/v1", "qwen-4-35b"])
         self.assertEqual(launched, ["q4-think"])
         self.assertEqual(service_calls, [("openwebui", "stop")])
+
+    def test_tray_handlers_emit_notifications_on_errors_and_launch(self) -> None:
+        events = []
+
+        def record(title: str, message: str, error: bool = False) -> None:
+            events.append((title, message, error))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_oc = Path(tmp) / "OpenCode.exe"
+            fake_oc.write_text("", encoding="utf-8")
+            manager = mock.MagicMock()
+            manager.launch.return_value = {
+                "current": {
+                    "name": "Qwen 4 — Thinking",
+                    "port": 8000,
+                    "resolved_options": {"context": 65536, "mtp": False},
+                }
+            }
+            manager.restart_current.return_value = {
+                "current": {
+                    "name": "Qwen 4 — Thinking",
+                    "port": 8000,
+                    "resolved_options": {"context": 65536, "mtp": True},
+                }
+            }
+            server = mock.MagicMock(service_lock=threading.Lock())
+            config = {"_opencode": {"app": str(fake_oc)}, "services": {}}
+
+            opened = []
+            handlers = app.build_tray_handlers(
+                manager,
+                config,
+                server,
+                notify=record,
+                copy_text=lambda text: text == "ok",
+                open_path=opened.append,
+            )
+
+            handlers["launch"]("q4-think")
+            handlers["restart"]()
+            handlers["copy"]("ok")
+            handlers["copy"]("fail")
+            handlers["open_opencode"]()
+            self.assertEqual(opened, [str(fake_oc)])
+
+            manager.launch.side_effect = FileNotFoundError("missing model.gguf")
+            manager.restart_current.side_effect = RuntimeError("external server running")
+            manager.stop.side_effect = [RuntimeError("No model is running"), RuntimeError("access denied")]
+
+            handlers["launch"]("q4-think")
+            handlers["restart"]()
+            handlers["stop"]()  # No model running -> silent idle return
+            handlers["stop"]()  # Unexpected error -> error notification
+            with mock.patch.object(app, "control_service", side_effect=ValueError("OpenWebUI is not configured")):
+                handlers["service"]("openwebui", "start")
+            failing_handlers = app.build_tray_handlers(
+                manager,
+                config,
+                server,
+                notify=record,
+                copy_text=lambda _text: True,
+                open_path=mock.Mock(side_effect=OSError("cannot launch app")),
+            )
+            failing_handlers["open_opencode"]()
+
+        self.assertEqual(
+            events,
+            [
+                ("Model ready", "Qwen 4 — Thinking ready (port 8000 · 65536 ctx · MTP off)", False),
+                ("Model restarted", "Qwen 4 — Thinking ready (port 8000 · 65536 ctx · MTP on)", False),
+                ("Clipboard copy failed", "Could not copy text to the Windows clipboard.", True),
+                ("Launch failed", "missing model.gguf (see web-launcher.log)", True),
+                ("Restart failed", "external server running (see web-launcher.log)", True),
+                ("Stop failed", "access denied (see web-launcher.log)", True),
+                ("openwebui start failed", "OpenWebUI is not configured (see web-launcher.log)", True),
+                ("OpenCode failed", "cannot launch app (see web-launcher.log)", True),
+            ],
+        )
+
+    def test_tray_show_notification_balloon(self) -> None:
+        import os
+
+        tray = app.WindowsTrayIcon(
+            "http://127.0.0.1:8766/",
+            Path("unused.ico"),
+            on_stop=lambda: None,
+            on_quit=lambda: None,
+        )
+        self.assertFalse(tray.show_notification("Title", "Before icon ready"))
+        if os.name == "nt":
+            import ctypes
+
+            tray.hwnd = 1234
+            tray.notify_data = app.NOTIFYICONDATAW()
+            captured = []
+
+            def fake_notify(message_id, nid_ptr):
+                nid = ctypes.cast(nid_ptr, ctypes.POINTER(app.NOTIFYICONDATAW)).contents
+                captured.append((message_id, nid.uFlags, nid.dwInfoFlags, nid.szInfoTitle, nid.szInfo))
+                return 1
+
+            with mock.patch.object(ctypes.windll.shell32, "Shell_NotifyIconW", side_effect=fake_notify):
+                self.assertTrue(tray.show_notification("Launch failed", "Model file missing", error=True))
+                self.assertTrue(tray.show_notification("Model ready", "Ready on port 8000", error=False))
+
+            self.assertEqual(len(captured), 2)
+            self.assertEqual(captured[0][0], app.WindowsTrayIcon.NIM_MODIFY)
+            self.assertTrue(captured[0][1] & app.WindowsTrayIcon.NIF_INFO)
+            self.assertEqual(captured[0][2], app.WindowsTrayIcon.NIIF_ERROR)
+            self.assertEqual(captured[0][3], "Launch failed")
+            self.assertEqual(captured[0][4], "Model file missing")
+            self.assertEqual(captured[1][2], app.WindowsTrayIcon.NIIF_INFO)
 
 
 if __name__ == "__main__":

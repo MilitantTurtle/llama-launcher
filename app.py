@@ -335,6 +335,182 @@ def strip_jsonc(text: str) -> tuple[str, bool]:
     return without_commas, changed or without_commas != stripped
 
 
+def _skip_jsonc_ws_and_comments(text: str, pos: int) -> int:
+    length = len(text)
+    while pos < length:
+        char = text[pos]
+        if char in " \t\r\n":
+            pos += 1
+        elif text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = length if nl == -1 else nl + 1
+        elif text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            if end == -1:
+                raise ValueError("Unterminated block comment in JSONC")
+            pos = end + 2
+        else:
+            break
+    return pos
+
+
+def _scan_jsonc_string(text: str, pos: int) -> tuple[str, int]:
+    if pos >= len(text) or text[pos] != '"':
+        raise ValueError("Expected JSON string")
+    i = pos + 1
+    length = len(text)
+    while i < length:
+        char = text[i]
+        if char == "\\":
+            i += 2
+        elif char == '"':
+            return json.loads(text[pos : i + 1]), i + 1
+        else:
+            i += 1
+    raise ValueError("Unterminated string in JSONC")
+
+
+def _scan_jsonc_value_end(text: str, pos: int) -> int:
+    length = len(text)
+    if pos >= length:
+        raise ValueError("Expected JSON value")
+    first = text[pos]
+    if first == '"':
+        _, end = _scan_jsonc_string(text, pos)
+        return end
+    if first in "{[":
+        depth = 0
+        i = pos
+        while i < length:
+            char = text[i]
+            if char == '"':
+                _, i = _scan_jsonc_string(text, i)
+                continue
+            if text.startswith("//", i):
+                nl = text.find("\n", i + 2)
+                i = length if nl == -1 else nl + 1
+                continue
+            if text.startswith("/*", i):
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    raise ValueError("Unterminated block comment in JSONC")
+                i = end + 2
+                continue
+            if char in "{[":
+                depth += 1
+            elif char in "}]":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        raise ValueError("Unterminated container in JSONC")
+    i = pos
+    while i < length and text[i] not in " \t\r\n,}]/" and not text.startswith("//", i) and not text.startswith("/*", i):
+        i += 1
+    if i == pos:
+        raise ValueError("Invalid JSON value token")
+    return i
+
+
+def _scan_jsonc_object_members(text: str, open_brace_pos: int) -> tuple[list[tuple[str, int, int, int, int, bool]], int]:
+    if open_brace_pos >= len(text) or text[open_brace_pos] != "{":
+        raise ValueError("Expected '{'")
+    members: list[tuple[str, int, int, int, int, bool]] = []
+    pos = _skip_jsonc_ws_and_comments(text, open_brace_pos + 1)
+    length = len(text)
+    while pos < length:
+        if text[pos] == "}":
+            return members, pos
+        key_start = pos
+        key_str, pos = _scan_jsonc_string(text, pos)
+        pos = _skip_jsonc_ws_and_comments(text, pos)
+        if pos >= length or text[pos] != ":":
+            raise ValueError("Expected ':' after object key in JSONC")
+        val_start = _skip_jsonc_ws_and_comments(text, pos + 1)
+        val_end = _scan_jsonc_value_end(text, val_start)
+        after_val = _skip_jsonc_ws_and_comments(text, val_end)
+        if after_val < length and text[after_val] == ",":
+            has_comma = True
+            after_comma_pos = after_val + 1
+            pos = _skip_jsonc_ws_and_comments(text, after_comma_pos)
+        else:
+            has_comma = False
+            after_comma_pos = val_end
+            pos = after_val
+        members.append((key_str, key_start, val_start, val_end, after_comma_pos, has_comma))
+    raise ValueError("Unterminated object in JSONC")
+
+
+def _jsonc_line_indent(text: str, pos: int) -> str:
+    line_start = text.rfind("\n", 0, pos) + 1
+    match = re.match(r"[ \t]*", text[line_start:pos])
+    return match.group(0) if match else ""
+
+
+def _format_jsonc_value(value: object, indent_str: str, newline: str) -> str:
+    rendered = json.dumps(value, ensure_ascii=False, indent=2)
+    return f"{newline}{indent_str}".join(rendered.splitlines())
+
+
+def _upsert_jsonc_object_member(text: str, open_brace_pos: int, key_name: str, value: object, newline: str) -> str:
+    members, close_brace_pos = _scan_jsonc_object_members(text, open_brace_pos)
+    matching = [m for m in members if m[0] == key_name]
+    if matching:
+        _, key_start, val_start, val_end, _, _ = matching[-1]
+        entry_indent = _jsonc_line_indent(text, key_start)
+        formatted = _format_jsonc_value(value, entry_indent, newline)
+        return text[:val_start] + formatted + text[val_end:]
+
+    brace_indent = _jsonc_line_indent(text, open_brace_pos)
+    key_json = json.dumps(key_name, ensure_ascii=False)
+    if members:
+        _, prev_key_start, _, prev_val_end, prev_after_comma, prev_has_comma = members[-1]
+        if "\n" in text[open_brace_pos:prev_key_start]:
+            entry_indent = _jsonc_line_indent(text, prev_key_start)
+        else:
+            entry_indent = brace_indent + "  "
+        comma_suffix = "," if prev_has_comma else ""
+        formatted = _format_jsonc_value(value, entry_indent, newline)
+        close_line_start = text.rfind("\n", prev_after_comma, close_brace_pos)
+        if close_line_start != -1:
+            insert_pos = close_line_start - 1 if (close_line_start > 0 and text[close_line_start - 1] == "\r") else close_line_start
+            snippet = f"{newline}{entry_indent}{key_json}: {formatted}{comma_suffix}"
+        else:
+            insert_pos = close_brace_pos
+            snippet = f"{newline}{entry_indent}{key_json}: {formatted}{comma_suffix}{newline}{brace_indent}"
+        updated = text[:insert_pos] + snippet + text[insert_pos:]
+        if not prev_has_comma:
+            updated = updated[:prev_val_end] + "," + updated[prev_val_end:]
+        return updated
+
+    entry_indent = brace_indent + "  "
+    formatted = _format_jsonc_value(value, entry_indent, newline)
+    close_line_start = text.rfind("\n", open_brace_pos, close_brace_pos)
+    if close_line_start != -1:
+        insert_pos = close_line_start - 1 if (close_line_start > 0 and text[close_line_start - 1] == "\r") else close_line_start
+        snippet = f"{newline}{entry_indent}{key_json}: {formatted}"
+    else:
+        insert_pos = close_brace_pos
+        snippet = f"{newline}{entry_indent}{key_json}: {formatted}{newline}{brace_indent}"
+    return text[:insert_pos] + snippet + text[insert_pos:]
+
+
+def _patch_jsonc_launchpad_provider(original: str, provider: dict) -> str:
+    """Splice Launchpad's provider entry into a JSONC config while preserving comments and trailing commas."""
+    newline = "\r\n" if "\r\n" in original else "\n"
+    root_start = _skip_jsonc_ws_and_comments(original, 1 if original.startswith("\ufeff") else 0)
+    if root_start >= len(original) or original[root_start] != "{":
+        raise ValueError("OpenCode config root is not a JSON object")
+    root_members, _ = _scan_jsonc_object_members(original, root_start)
+    provider_members = [m for m in root_members if m[0] == "provider"]
+    if not provider_members:
+        return _upsert_jsonc_object_member(original, root_start, "provider", {OPENCODE_PROVIDER_ID: provider}, newline)
+    _, _, prov_val_start, prov_val_end, _, _ = provider_members[-1]
+    if original[prov_val_start:prov_val_end].startswith("{"):
+        return _upsert_jsonc_object_member(original, prov_val_start, OPENCODE_PROVIDER_ID, provider, newline)
+    return _upsert_jsonc_object_member(original, root_start, "provider", {OPENCODE_PROVIDER_ID: provider}, newline)
+
+
 def sync_opencode_config(
     opencode: dict | None,
     models: list[dict],
@@ -342,18 +518,16 @@ def sync_opencode_config(
     *,
     active_context: int | None = None,
 ) -> bool:
-    """Write/refresh OpenCode's 'launchpad' provider from the registry without altering other config."""
+    """Write/refresh OpenCode's 'launchpad' provider from the registry without altering other config or comments."""
     if not opencode or not opencode.get("sync") or not opencode.get("config_path"):
         return False
     path = Path(opencode["config_path"])
     if not path.is_file():
         LOGGER.warning("OpenCode config not found, skipping sync: %s", path)
         return False
-    original = path.read_text(encoding="utf-8")
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        original = handle.read()
     json_text, had_comments = strip_jsonc(original)
-    if had_comments:
-        LOGGER.warning("OpenCode config has comments or trailing commas; not rewriting it automatically: %s", path)
-        return False
     try:
         data = json.loads(json_text)
     except json.JSONDecodeError:
@@ -394,14 +568,32 @@ def sync_opencode_config(
         return False
     if providers.get(OPENCODE_PROVIDER_ID) == provider:
         return False
-    providers[OPENCODE_PROVIDER_ID] = provider
+    if had_comments:
+        try:
+            patched = _patch_jsonc_launchpad_provider(original, provider)
+            verify_text, _ = strip_jsonc(patched)
+            verified = json.loads(verify_text)
+        except (ValueError, json.JSONDecodeError) as error:
+            LOGGER.warning("OpenCode config has comments that could not be patched safely (%s); skipping sync: %s", error, path)
+            return False
+        if not isinstance(verified, dict) or (verified.get("provider") or {}).get(OPENCODE_PROVIDER_ID) != provider:
+            LOGGER.warning("OpenCode JSONC patch verification failed; skipping sync: %s", path)
+            return False
+        if patched == original:
+            return False
+    else:
+        providers[OPENCODE_PROVIDER_ID] = provider
     original_backup = path.with_name(path.name + ".launchpad-original")
     if not original_backup.exists():
         shutil.copy2(path, original_backup)
     temp_path = path.with_name(path.name + ".tmp")
-    with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+    if had_comments:
+        with temp_path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(patched)
+    else:
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
     os.replace(temp_path, path)
     LOGGER.info("Synced OpenCode provider '%s' with %s models: %s", OPENCODE_PROVIDER_ID, len(entries), path)
     return True
@@ -3674,10 +3866,16 @@ class WindowsTrayIcon:
     WM_RBUTTONUP = 0x0205
     WM_CONTEXTMENU = 0x007B
     NIM_ADD = 0x00000000
+    NIM_MODIFY = 0x00000001
     NIM_DELETE = 0x00000002
     NIF_MESSAGE = 0x00000001
     NIF_ICON = 0x00000002
     NIF_TIP = 0x00000004
+    NIF_INFO = 0x00000010
+    NIIF_NONE = 0x00000000
+    NIIF_INFO = 0x00000001
+    NIIF_WARNING = 0x00000002
+    NIIF_ERROR = 0x00000003
     MF_STRING = 0x00000000
     MF_GRAYED = 0x00000001
     MF_CHECKED = 0x00000008
@@ -3732,6 +3930,7 @@ class WindowsTrayIcon:
         self.hwnd = None
         self.hicon = None
         self.notify_data = None
+        self._notify_lock = threading.RLock()
         self._wndproc = None
 
     def start(self) -> None:
@@ -3746,9 +3945,35 @@ class WindowsTrayIcon:
             ctypes.windll.user32.PostMessageW(self.hwnd, self.WM_CLOSE, 0, 0)
 
     def _remove_icon(self) -> None:
-        if self.notify_data is not None:
-            ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self.notify_data))
-            self.notify_data = None
+        with self._notify_lock:
+            if self.notify_data is not None:
+                ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self.notify_data))
+                self.notify_data = None
+
+    def show_notification(self, title: str, message: str, *, error: bool = False) -> bool:
+        """Display a Windows taskbar balloon notification from the tray icon."""
+        if os.name != "nt":
+            return False
+        clean_title = " ".join(str(title or "Local Model Launchpad").split())[:63]
+        clean_message = " ".join(str(message or "").split())[:255]
+        if not clean_message:
+            return False
+        with self._notify_lock:
+            if self.notify_data is None or not self.hwnd:
+                return False
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = self.hwnd
+            nid.uID = 1
+            nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP | self.NIF_INFO
+            nid.uCallbackMessage = self.WM_TRAY
+            nid.hIcon = self.hicon or self.notify_data.hIcon
+            nid.szTip = "Local Model Launchpad"
+            nid.szInfoTitle = clean_title
+            nid.szInfo = clean_message
+            nid.uTimeoutOrVersion = 10000
+            nid.dwInfoFlags = self.NIIF_ERROR if error else self.NIIF_INFO
+            return bool(ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid)))
 
     def _prepare_menu_data(self, state: dict) -> dict:
         running = bool(state.get("running"))
@@ -4109,9 +4334,10 @@ class WindowsTrayIcon:
             notify_data.uCallbackMessage = self.WM_TRAY
             notify_data.hIcon = self.hicon
             notify_data.szTip = "Local Model Launchpad"
-            self.notify_data = notify_data
             if not shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(notify_data)):
                 raise ctypes.WinError()
+            with self._notify_lock:
+                self.notify_data = notify_data
             LOGGER.info("Windows tray icon started")
             self.ready.set()
             message = wintypes.MSG()
@@ -4139,7 +4365,30 @@ def stop_manager_if_running(manager: LaunchManager) -> None:
         LOGGER.exception("Unable to stop active model during launcher shutdown")
 
 
-def stop_model_from_tray(manager: LaunchManager) -> dict | None:
+def _format_tray_error(error: Exception) -> str:
+    detail = " ".join(str(error or type(error).__name__).split())
+    suffix = " (see web-launcher.log)"
+    max_detail = 255 - len(suffix)
+    if len(detail) > max_detail:
+        detail = detail[: max(0, max_detail - 3)].rstrip() + "..."
+    return f"{detail}{suffix}"
+
+
+def summarize_tray_launch(status: dict | None) -> str:
+    """Format a concise tray balloon summary showing active port, context, and MTP state."""
+    current = (status or {}).get("current") or {}
+    name = str(current.get("name") or "Model server").strip()
+    resolved = current.get("resolved_options") or {}
+    parts = [f"port {current['port']}"] if current.get("port") else []
+    if resolved.get("context"):
+        parts.append(f"{int(resolved['context'])} ctx")
+    if "mtp" in resolved:
+        parts.append("MTP on" if resolved.get("mtp") else "MTP off")
+    detail = " · ".join(parts)
+    return f"{name} ready ({detail})" if detail else f"{name} ready"
+
+
+def stop_model_from_tray(manager: LaunchManager, on_error=None) -> dict | None:
     try:
         result = manager.stop()
         LOGGER.info("Model server stopped from Windows tray")
@@ -4149,9 +4398,93 @@ def stop_model_from_tray(manager: LaunchManager) -> dict | None:
             LOGGER.info("Tray stop requested with no model server running")
             return {"status": "idle"}
         LOGGER.exception("Unable to stop model server from Windows tray")
-    except Exception:
+        if on_error is not None:
+            on_error("Stop failed", _format_tray_error(error))
+    except Exception as error:
         LOGGER.exception("Unable to stop model server from Windows tray")
+        if on_error is not None:
+            on_error("Stop failed", _format_tray_error(error))
     return None
+
+
+def build_tray_handlers(
+    manager: LaunchManager,
+    config: dict,
+    server,
+    *,
+    notify=None,
+    copy_text=copy_text_to_clipboard,
+    open_path=None,
+) -> dict:
+    """Build Windows tray callbacks that emit balloon notifications on errors and ready state."""
+    def emit(title: str, message: str, *, error: bool = False) -> None:
+        if notify is not None:
+            try:
+                notify(title, message, error=error)
+            except Exception:
+                LOGGER.debug("Unable to display tray notification", exc_info=True)
+
+    def stop_from_tray() -> None:
+        LOGGER.info("Stop-model requested from Windows tray")
+        stop_model_from_tray(manager, on_error=lambda title, msg: emit(title, msg, error=True))
+
+    def restart_from_tray() -> None:
+        LOGGER.info("Restart-model requested from Windows tray")
+        try:
+            status = manager.restart_current()
+        except Exception as error:
+            LOGGER.exception("Unable to restart model from Windows tray")
+            emit("Restart failed", _format_tray_error(error), error=True)
+        else:
+            emit("Model restarted", summarize_tray_launch(status))
+
+    def launch_from_tray(profile_id: str) -> None:
+        LOGGER.info("Launch requested from Windows tray: profile=%s", profile_id)
+        try:
+            status = manager.launch(profile_id)
+        except Exception as error:
+            LOGGER.exception("Unable to launch profile from Windows tray: %s", profile_id)
+            emit("Launch failed", _format_tray_error(error), error=True)
+        else:
+            emit("Model ready", summarize_tray_launch(status))
+
+    def copy_from_tray(text: str) -> None:
+        if not copy_text(text):
+            emit("Clipboard copy failed", "Could not copy text to the Windows clipboard.", error=True)
+
+    def service_action_from_tray(service_id: str, action: str) -> None:
+        LOGGER.info("Service action requested from Windows tray: service=%s action=%s", service_id, action)
+        try:
+            with server.service_lock:
+                control_service(config, service_id, action)
+        except Exception as error:
+            LOGGER.exception("Unable to %s service %s from Windows tray", action, service_id)
+            emit(f"{service_id} {action} failed", _format_tray_error(error), error=True)
+
+    open_opencode = None
+    opencode_settings = config.get("_opencode") or {}
+    opencode_app = opencode_settings.get("app")
+    if opencode_app and Path(opencode_app).is_file():
+        launcher = open_path or getattr(os, "startfile", None)
+
+        def open_opencode() -> None:
+            LOGGER.info("Opening OpenCode from Windows tray")
+            try:
+                if launcher is None:
+                    raise RuntimeError("Launching apps directly is only supported on Windows")
+                launcher(opencode_app)  # noqa: S606 - user-configured local app
+            except Exception as error:
+                LOGGER.exception("Unable to open OpenCode")
+                emit("OpenCode failed", _format_tray_error(error), error=True)
+
+    return {
+        "stop": stop_from_tray,
+        "restart": restart_from_tray,
+        "launch": launch_from_tray,
+        "copy": copy_from_tray,
+        "service": service_action_from_tray,
+        "open_opencode": open_opencode,
+    }
 
 
 def run() -> None:
@@ -4209,16 +4542,15 @@ def run() -> None:
     server = LauncherHTTPServer((host, port), RequestHandler, config, registry, manager, secrets.token_urlsafe(32))
     tray = None
     if os.name == "nt":
-        def stop_from_tray() -> None:
-            LOGGER.info("Stop-model requested from Windows tray")
-            stop_model_from_tray(manager)
-
-        def restart_from_tray() -> None:
-            LOGGER.info("Restart-model requested from Windows tray")
-            try:
-                manager.restart_current()
-            except Exception:
-                LOGGER.exception("Unable to restart model from Windows tray")
+        tray: WindowsTrayIcon | None = None
+        tray_handlers = build_tray_handlers(
+            manager,
+            config,
+            server,
+            notify=lambda title, msg, error=False: tray.show_notification(title, msg, error=error) if tray is not None else False,
+        )
+        stop_from_tray = tray_handlers["stop"]
+        restart_from_tray = tray_handlers["restart"]
 
         def quit_from_tray() -> None:
             LOGGER.info("Quit requested from Windows tray")
@@ -4241,42 +4573,17 @@ def run() -> None:
                 "services": fast_tray_service_status(config),
             }
 
-        def launch_from_tray(profile_id: str) -> None:
-            LOGGER.info("Launch requested from Windows tray: profile=%s", profile_id)
-            try:
-                manager.launch(profile_id)
-            except Exception:
-                LOGGER.exception("Unable to launch profile from Windows tray: %s", profile_id)
-
-        def service_action_from_tray(service_id: str, action: str) -> None:
-            LOGGER.info("Service action requested from Windows tray: service=%s action=%s", service_id, action)
-            try:
-                with server.service_lock:
-                    control_service(config, service_id, action)
-            except Exception:
-                LOGGER.exception("Unable to %s service %s from Windows tray", action, service_id)
-
-        open_opencode = None
-        opencode_settings = config.get("_opencode") or {}
-        if opencode_settings.get("app") and Path(opencode_settings["app"]).is_file():
-            def open_opencode() -> None:
-                LOGGER.info("Opening OpenCode from Windows tray")
-                try:
-                    os.startfile(opencode_settings["app"])  # noqa: S606 - user-configured local app
-                except Exception:
-                    LOGGER.exception("Unable to open OpenCode")
-
         tray = WindowsTrayIcon(
             f"http://127.0.0.1:{port}/",
             STATIC_DIR / "launchpad.ico",
             stop_from_tray,
             quit_from_tray,
             get_menu_state=tray_menu_state,
-            on_launch=launch_from_tray,
+            on_launch=tray_handlers["launch"],
             on_restart=restart_from_tray,
-            on_copy_text=copy_text_to_clipboard,
-            on_service_action=service_action_from_tray,
-            on_open_opencode=open_opencode,
+            on_copy_text=tray_handlers["copy"],
+            on_service_action=tray_handlers["service"],
+            on_open_opencode=tray_handlers["open_opencode"],
         )
         tray.start()
     PID_PATH.write_text(str(os.getpid()), encoding="ascii")
