@@ -1959,7 +1959,12 @@ def fuzzy_score(file_text: str, candidate_text: str) -> tuple[float, list[str]] 
             corroborated = True
             reasons.append(f"same version {file_version}")
         elif file_version.split(".")[0] == candidate_version.split(".")[0]:
-            score += 0.5
+            # Same major version: nearer minor versions rank higher (1.7 is closer to 1.5 than to 1.0).
+            try:
+                nearness = max(0.0, 1.0 - abs(float(file_version) - float(candidate_version)))
+            except ValueError:
+                nearness = 0.0
+            score += 0.5 + 0.5 * nearness
             reasons.append(f"close version ({file_version} vs {candidate_version})")
         else:
             score -= 1

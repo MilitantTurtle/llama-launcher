@@ -574,6 +574,24 @@ class PresetAndRuntimeFeatureTests(unittest.TestCase):
         self.assertEqual(library.match("C:/models/Qwen3.8-27B-Q4_K_M.gguf")["id"], "qwen38-27b")
         self.assertEqual(library.match("C:/models/Ternary-Bonsai-2-27B-PTQ1_0.gguf")["id"], "ternary-bonsai-2-27b")
 
+    def test_bundled_preset_library_includes_december_2026_small_models(self) -> None:
+        library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+        expected = {
+            "C:/models/Ornith-1.5-9B-Q6_K.gguf": "ornith15-9b",
+            "C:/models/Nanbeige4.3-3B-Q6_K.gguf": "nanbeige43-3b",
+            "C:/models/MiniCPM5-2B-Q8_0.gguf": "minicpm5-2b",
+            "C:/models/LFM3-1.7B-Q8_0.gguf": "lfm3-1-7b",
+            "C:/models/K2-Horizon-7B-Q6_K.gguf": "k2-horizon-7b",
+        }
+        for path, entry_id in expected.items():
+            self.assertEqual(library.match(path)["id"], entry_id, path)
+        # Older siblings keep their own entries.
+        self.assertEqual(library.match("C:/models/Ornith-1.0-9B-Q4_K_M.gguf")["id"], "ornith10")
+        self.assertEqual(library.match("C:/models/MiniCPM5-1B-Q8_0.gguf")["id"], "minicpm5-1b")
+        nanbeige = {profile["name"]: profile for profile in library.get("nanbeige43-3b")["profiles"]}
+        self.assertEqual(nanbeige["Agentic / Tool Use"]["generation"]["reasoning_preserve"], "on")
+        self.assertEqual(nanbeige["Reasoning / Chat"]["generation"]["reasoning_preserve"], "off")
+
     def test_no_mmap_args_adapts_to_llama_cpp_v1_load_mode(self) -> None:
         with mock.patch.object(app, "server_help_text", return_value="--load-mode <mode>  default: mmap"):
             self.assertEqual(app.no_mmap_args("llama-server.exe"), ["--load-mode", "none"])
@@ -1205,10 +1223,10 @@ class TrayVisibilityAndPossibleMatchTests(unittest.TestCase):
 
     def test_possible_matches_need_a_shared_name_and_a_corroborating_version_or_size(self) -> None:
         library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
-        newer_ornith = "C:/models/Ornith-1.5-9B-Q4_K_M.gguf"
+        newer_ornith = "C:/models/Ornith-1.7-9B-Q4_K_M.gguf"
         self.assertIsNone(library.match(newer_ornith))
         possible = library.possible_matches(newer_ornith)
-        self.assertEqual(possible[0]["id"], "ornith10")
+        self.assertEqual(possible[0]["id"], "ornith15-9b")
         self.assertEqual(possible[0]["kind"], "library")
         self.assertIn("same size 9B", possible[0]["reasons"])
         self.assertEqual(library.possible_matches("C:/models/some-random-model-7b.gguf"), [])
@@ -1219,12 +1237,12 @@ class TrayVisibilityAndPossibleMatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             renamed = Path(tmp) / "my-favourite-finetune.gguf"
             _write_identity_gguf(renamed, {
-                "general.basename": "Ornith-1.5",
+                "general.basename": "Ornith-1.7",
                 "general.size_label": "9B",
                 "general.base_model.0.name": "Ornith 1.0 9B",
             })
             names = app.gguf_identity_names(str(renamed))
-            self.assertEqual(names, ["Ornith-1.5 9B", "Ornith 1.0 9B"])
+            self.assertEqual(names, ["Ornith-1.7 9B", "Ornith 1.0 9B"])
             library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
             possible = library.possible_matches(str(renamed), names)
             self.assertEqual(possible[0]["id"], "ornith10")
@@ -1234,12 +1252,12 @@ class TrayVisibilityAndPossibleMatchTests(unittest.TestCase):
     def test_confirmed_possible_match_bypasses_only_the_filename_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             registry, root = self._registry(Path(tmp))
-            newer = root / "Ornith-1.5-9B-Q4_K_M.gguf"
+            newer = root / "Ornith-1.7-9B-Q4_K_M.gguf"
             newer.write_bytes(b"GGUF")
             with self.assertRaisesRegex(ValueError, "does not match"):
-                registry.add_model(self._payload("Ornith 1.5", newer, preset_id="ornith10"))
-            registry.add_model(self._payload("Ornith 1.5", newer, preset_id="ornith10", preset_confirmed=True))
-            model = next(item for item in registry.data["models"] if item["name"] == "Ornith 1.5")
+                registry.add_model(self._payload("Ornith 1.7", newer, preset_id="ornith10"))
+            registry.add_model(self._payload("Ornith 1.7", newer, preset_id="ornith10", preset_confirmed=True))
+            model = next(item for item in registry.data["models"] if item["name"] == "Ornith 1.7")
             self.assertEqual(model["preset_library_id"], "ornith10")
             self.assertGreaterEqual(len(model["profiles"]), 2)
             with self.assertRaisesRegex(ValueError, "no longer exists"):

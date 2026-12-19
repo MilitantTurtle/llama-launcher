@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-15",
+  "updated_at": "2026-12-19",
   "policy": {
     "provenance": "creator-model-card-or-creator-reference-inference-only",
     "context_is_separate": true,
@@ -1222,6 +1222,116 @@
           "reasoning": "off",
           "sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0},
           "generation": {"n_predict": 16384}
+        }
+      ]
+    },
+    {
+      "id": "ornith15-9b",
+      "name": "Ornith 1.5 9B",
+      "patterns": ["ornith[._-]?1[._-]?5[._-]?9b"],
+      "source": {
+        "publisher": "Ornith AI",
+        "url": "https://huggingface.co/ornith-ai/Ornith-1.5-9B",
+        "checked_at": "2026-12-19"
+      },
+      "profiles": [
+        {
+          "name": "Precise Coding",
+          "mode": "Reasoning / Precise Coding",
+          "reasoning": "on",
+          "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0}
+        },
+        {
+          "name": "General Thinking",
+          "mode": "Reasoning / General",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0}
+        }
+      ]
+    },
+    {
+      "id": "nanbeige43-3b",
+      "name": "Nanbeige 4.3 3B",
+      "patterns": ["nanbeige[._-]?4[._-]?3[._-]?3b"],
+      "source": {
+        "publisher": "Nanbeige",
+        "url": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B",
+        "checked_at": "2026-12-19"
+      },
+      "profiles": [
+        {
+          "name": "Reasoning / Chat",
+          "mode": "Thinking / Reasoning and Chat",
+          "reasoning": "on",
+          "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+          "generation": {"n_predict": 131072, "reasoning_preserve": "off"}
+        },
+        {
+          "name": "Agentic / Tool Use",
+          "mode": "Thinking / Agentic and Tool Use",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+          "generation": {"n_predict": 65536, "reasoning_preserve": "on"}
+        }
+      ]
+    },
+    {
+      "id": "minicpm5-2b",
+      "name": "MiniCPM5 2B",
+      "patterns": ["minicpm5[._-]?2b"],
+      "source": {
+        "publisher": "OpenBMB",
+        "url": "https://huggingface.co/openbmb/MiniCPM5-2B",
+        "checked_at": "2026-12-19"
+      },
+      "profiles": [
+        {
+          "name": "Thinking",
+          "mode": "Thinking / General and Tool Use",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "min_p": 0.0}
+        }
+      ]
+    },
+    {
+      "id": "lfm3-1-7b",
+      "name": "LFM3 1.7B",
+      "patterns": ["lfm[._-]?3[._-]?1[._-]?7b"],
+      "source": {
+        "publisher": "Liquid AI",
+        "url": "https://huggingface.co/LiquidAI/LFM3-1.7B",
+        "checked_at": "2026-12-19"
+      },
+      "profiles": [
+        {
+          "name": "General",
+          "mode": "Thinking / Chat, Tools and Coding",
+          "reasoning": "on",
+          "sampling": {"temperature": 0.1, "top_k": 50, "repeat_penalty": 1.1}
+        },
+        {
+          "name": "Math / STEM",
+          "mode": "Thinking / Math and STEM",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+        }
+      ]
+    },
+    {
+      "id": "k2-horizon-7b",
+      "name": "K2-Horizon 7B",
+      "patterns": ["k2[._-]?horizon[._-]?7b"],
+      "source": {
+        "publisher": "Institute of Foundation Models",
+        "url": "https://huggingface.co/IFM/K2-Horizon-7B",
+        "checked_at": "2026-12-19"
+      },
+      "profiles": [
+        {
+          "name": "Reasoning",
+          "mode": "Thinking / Always-on Reasoning",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95}
         }
       ]
     }
