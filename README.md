@@ -69,6 +69,7 @@ Selecting a `.gguf` automatically inspects its GGUF header and file size against
 - **llama.cpp builds (`server.builds`):** Register optional alternate binaries (such as PrismML's ternary fork) under `server.builds` in `config.json`, then pick builds per model in Add Model or directly on model cards.
 - **Modern `llama.cpp` support:** Launchpad uses `--load-mode none` on v1.0+ builds that removed `--no-mmap`, passes `--ple` for separate N-gram shards, and exposes an inline **MTP (`draft-mtp`)** toggle on supported models.
 - Choosing a model GGUF fills a readable model name and inferred family from the filename while preserving later manual edits. Matching `preset-library.json` entries label each profile value as **From preset**, **Your value**, **Fallback**, or **Ignored**.
+- **Possibly a known model:** when no preset pattern matches exactly (a newer version, a renamed fine-tune), Add Model compares the family name, version and parameter size from the filename and the GGUF metadata (`general.name`, `general.basename`, base-model names) and asks whether to apply a similar library preset or to copy every profile, including context, KV cache and batch settings, from one of your similar model cards. Nothing is applied unless you choose it.
 
 ## Windows Tray & Optional OpenCode Sync
 
@@ -76,6 +77,7 @@ Right-clicking the Launchpad tray icon provides:
 
 - **Launch options** submenu to override **Context** (`32K`–`256K`), **KV cache** (`Auto`: `q8_0` at `128K+` and `f16` below, `f16`, `q8_0`, or mixed `K q8_0 / V f16`), and **MTP draft head** (`Off` / `On`) for the next launch or **Apply & restart active model**
 - **Launch model** submenu grouped by model and profile, **Restart active model**, and **Stop server**
+- Each model card has an **In tray / No tray** switch that controls whether the model appears in the **Launch model** submenu (`tray_hidden` in `models.json`)
 - Active API helpers: **Open API endpoint** (`/v1/models`), **Copy API URL** (`/v1`), and **Copy model alias**
 - **Connected services** submenu with fast parallel status checks plus Open / Start / Stop / Restart (preserving Launchpad's managed-service ownership and Llama Mayhem rules)
 - Optional **Open OpenCode** shortcut when an OpenCode executable is configured

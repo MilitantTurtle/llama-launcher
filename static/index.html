@@ -305,15 +305,10 @@
             </div>
             <a id="preset-match-source" href="#" target="_blank" rel="noopener noreferrer">View model card ↗</a>
           </div>
+          <p class="preset-match-question hidden" id="preset-match-question"></p>
+          <div class="preset-match-choices" id="preset-match-choices" role="radiogroup" aria-label="Preset to apply"></div>
           <div class="preset-match-profiles" id="preset-match-profiles"></div>
-          <label class="preset-match-choice" id="preset-match-choice">
-            <input id="use-preset-match" type="checkbox" checked>
-            <span>
-              <strong id="preset-match-choice-label">Import creator-recommended profiles</strong>
-              <small>Fields marked From preset replace the visible value. Fallback fields use it only when a profile omits that setting.</small>
-            </span>
-          </label>
-          <p>Context is independent of model-card presets and remains at the selected value above.</p>
+          <p id="preset-match-note">Context is independent of model-card presets and remains at the selected value above.</p>
         </section>
         <div class="checkbox-grid">
           <label><input name="vision" type="checkbox"> Enable projector for this profile</label>

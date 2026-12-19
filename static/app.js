@@ -31,8 +31,11 @@ let toastTimer;
 let currentPresetDraft = null;
 let currentRemoveModel = null;
 let currentGroupModel = null;
-let currentPresetMatch = null;
+let currentPresetMatch = null; // the chosen preset source ({kind, profiles}) used for field guidance, or null
 let currentPresetMatchKey = "";
+let presetMatchResult = null; // {match, possible, cards} from /api/preset-library/match
+let presetChoices = [];
+let selectedPresetChoiceKey = "none";
 let addModelIdentityAutofill = {name: "", family: ""};
 let addModelBuildAutofill = "default";
 let addModelMtpAutofill = false;
@@ -77,6 +80,22 @@ async function changeModelBuild(model, buildId) {
     state.catalog = result.catalog;
     renderCatalog();
     toast(`${model.name} now launches with ${serverBuildLabel(buildId)}`);
+  } catch (error) {
+    toast(error.message, true);
+    renderCatalog();
+  }
+}
+
+async function changeModelTray(model, visible, input) {
+  input.disabled = true;
+  try {
+    const result = await request("/api/models/tray", {
+      method: "POST",
+      body: JSON.stringify({id: model.id, visible}),
+    });
+    state.catalog = result.catalog;
+    renderCatalog();
+    toast(visible ? `${model.name} now appears in the tray menu` : `${model.name} hidden from the tray menu`);
   } catch (error) {
     toast(error.message, true);
     renderCatalog();
@@ -377,6 +396,7 @@ function modelsFromCatalog() {
         ple: profile.ple,
         source: profile.source,
         serverBuild: profile.server_build || "default",
+        trayVisible: profile.tray_visible !== false,
         profiles: [],
       });
     }
@@ -464,6 +484,7 @@ function modelCard(model) {
     <span class="model-summary-meta">
       ${model.serverBuild !== "default" ? `<span class="badge build-badge" title="${escapeHtml(serverBuildLabel(model.serverBuild))}">${escapeHtml(model.serverBuild.toUpperCase())}</span>` : ""}
       ${model.ple ? '<span class="badge ple-badge" title="Separate N-gram / PLE shard attached">PLE</span>' : ""}
+      ${model.trayVisible ? "" : '<span class="badge tray-badge" title="Hidden from the Windows tray Launch menu">NO TRAY</span>'}
       ${model.source === "user" ? '<span class="badge user-badge">USER</span>' : ""}
       ${model.profiles.some((profile) => profile.vision) ? '<span class="badge vision">VISION</span>' : ""}
       <span class="expand-caret" aria-hidden="true">⌄</span>
@@ -830,6 +851,20 @@ function modelCard(model) {
     buildSelect.addEventListener("change", () => changeModelBuild(model, buildSelect.value));
     actions.appendChild(buildSelect);
   }
+  const traySwitch = document.createElement("label");
+  traySwitch.className = "vision-switch compact-switch tray-switch";
+  traySwitch.title = "Show this model in the Windows tray's Launch model menu";
+  const trayInput = document.createElement("input");
+  trayInput.type = "checkbox";
+  trayInput.checked = model.trayVisible;
+  trayInput.setAttribute("aria-label", `Show ${model.name} in the tray menu`);
+  const trayTrack = document.createElement("span");
+  trayTrack.className = "switch-track";
+  const trayLabel = document.createElement("em");
+  trayLabel.textContent = trayInput.checked ? "In tray" : "No tray";
+  traySwitch.append(trayInput, trayTrack, trayLabel);
+  trayInput.addEventListener("change", () => changeModelTray(model, trayInput.checked, trayInput));
+  actions.appendChild(traySwitch);
   const removeModelButton = document.createElement("button");
   removeModelButton.type = "button";
   removeModelButton.className = "button secondary launch-button remove-model-button";
@@ -1334,9 +1369,22 @@ function presetMatchKey() {
 function clearPresetMatch() {
   currentPresetMatch = null;
   currentPresetMatchKey = "";
+  presetMatchResult = null;
+  presetChoices = [];
+  selectedPresetChoiceKey = "none";
   el("preset-match").classList.add("hidden");
+  el("preset-match").classList.remove("possible");
+  el("preset-match-choices").replaceChildren();
   el("preset-match-profiles").replaceChildren();
   clearPresetFieldGuidance();
+}
+
+function presetMatchHasSuggestions(result) {
+  return Boolean(result && (result.match || result.possible?.length || result.cards?.length));
+}
+
+function selectedPresetChoice() {
+  return presetChoices.find((choice) => choice.key === selectedPresetChoiceKey) || presetChoices.find((choice) => choice.kind === "none") || null;
 }
 
 const PRESET_GUIDANCE_FIELDS = [
@@ -1408,6 +1456,7 @@ function setPresetFieldState(fieldName, state) {
 function presetCoverageState(fieldName, profiles) {
   const supplied = profiles.filter((profile) => {
     if (fieldName === "reasoning") return profile.reasoning != null;
+    if (fieldName === "context") return profile.context != null;
     return Object.prototype.hasOwnProperty.call(profile.sampling || {}, fieldName);
   }).length;
   if (supplied === profiles.length) return "preset";
@@ -1417,17 +1466,26 @@ function presetCoverageState(fieldName, profiles) {
 
 function updatePresetFieldGuidance() {
   clearPresetFieldGuidance();
-  const profiles = currentPresetMatch?.profiles || [];
-  if (!profiles.length) return;
+  // Guidance only matters when there was something to choose from.
+  if (!presetChoices.some((choice) => choice.kind !== "none")) return;
 
-  const importing = el("use-preset-match").checked;
+  const profiles = currentPresetMatch?.profiles || [];
+  const fromCard = currentPresetMatch?.kind === "card";
   const summary = el("preset-field-guidance");
   const heading = document.createElement("strong");
   const detail = document.createElement("p");
-  if (!importing) {
+  if (!profiles.length) {
     for (const fieldName of PRESET_GUIDANCE_FIELDS) setPresetFieldState(fieldName, "manual");
-    heading.textContent = "Preset import is off — these are your manual profile values";
+    heading.textContent = "No preset applied — these are your manual profile values";
     detail.textContent = "The visible profile name, reasoning, context, sampling, vision, and memory-mapping choices will be used as entered.";
+  } else if (fromCard) {
+    setPresetFieldState("profile_name", "ignored");
+    for (const fieldName of ["vision", "no_mmap"]) setPresetFieldState(fieldName, "manual");
+    for (const fieldName of ["context", "reasoning", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"]) {
+      setPresetFieldState(fieldName, presetCoverageState(fieldName, profiles));
+    }
+    heading.textContent = "Copying another card's profiles — highlighted controls show what will be saved";
+    detail.textContent = "Each copied profile keeps its own context, sampling, reasoning, and performance settings (KV cache, batch, fit). Image profiles are skipped when there is no projector, and MTP is kept only if this model has an MTP head.";
   } else {
     setPresetFieldState("profile_name", "ignored");
     for (const fieldName of ["context", "vision", "no_mmap"]) setPresetFieldState(fieldName, "manual");
@@ -1457,51 +1515,203 @@ function presetSettingText(profile) {
   return settings.join(" · ");
 }
 
-function renderPresetMatch(match, key) {
-  currentPresetMatch = match;
+function presetProfileItem(title, detailText) {
+  const item = document.createElement("div");
+  item.className = "preset-match-profile";
+  const name = document.createElement("strong");
+  name.textContent = title;
+  const detail = document.createElement("small");
+  detail.textContent = detailText;
+  item.append(name, detail);
+  return item;
+}
+
+function cardProfileText(profile) {
+  const parts = [];
+  if (profile.context) parts.push(`ctx ${Number(profile.context).toLocaleString()}`);
+  if (profile.performance) {
+    const perf = profile.performance;
+    parts.push(`KV ${perf.cache_type_k}/${perf.cache_type_v}`, `batch ${perf.batch_size}/${perf.ubatch_size}`);
+    if (perf.fit === "off") parts.push(`fit off, ngl ${perf.gpu_layers}`);
+  }
+  if (profile.vision) parts.push("image");
+  if (profile.mtp) parts.push("MTP");
+  const sampling = presetSettingText({sampling: profile.sampling, generation: {}, reasoning: profile.reasoning});
+  return [parts.join(" · "), sampling].filter(Boolean).join(" · ");
+}
+
+function presetChoiceProfiles(choice) {
+  if (!choice) return [];
+  if (choice.kind === "card") return choice.card.profiles.map((profile) => ({...profile, sampling: profile.sampling || {}}));
+  if (choice.kind === "exact" || choice.kind === "library") return choice.entry.profiles;
+  return [];
+}
+
+function buildPresetChoices(result) {
+  const choices = [];
+  const match = result?.match;
+  if (match && match.profiles.length) {
+    const isReference = match.preset_status === "reference";
+    choices.push({
+      key: "exact",
+      kind: "exact",
+      entry: match,
+      badge: "Exact match",
+      title: `Import ${match.profiles.length} ${isReference ? "creator-reference" : "creator-recommended"} ${match.profiles.length === 1 ? "profile" : "profiles"} — ${match.name}`,
+      detail: "Fields marked From preset replace the visible value. Fallback fields use it only when a profile omits that setting.",
+    });
+  }
+  for (const entry of result?.possible || []) {
+    choices.push({
+      key: `library:${entry.id}`,
+      kind: "library",
+      entry,
+      badge: "Possible match",
+      title: entry.profiles.length
+        ? `${entry.name} — import ${entry.profiles.length} creator ${entry.profiles.length === 1 ? "profile" : "profiles"}`
+        : `${entry.name} — record the creator source only`,
+      detail: (entry.reasons || []).join(" · "),
+    });
+  }
+  for (const card of result?.cards || []) {
+    const sameFile = (card.reasons || [])[0]?.startsWith("this exact file");
+    choices.push({
+      key: `card:${card.id}`,
+      kind: "card",
+      card,
+      badge: sameFile ? "Already registered" : "Your card",
+      title: `Copy ${card.profiles.length} ${card.profiles.length === 1 ? "profile" : "profiles"} from “${card.name}”`,
+      detail: `${(card.reasons || []).join(" · ")} · includes context, KV cache and batch settings${card.server_build !== "default" ? ` · uses the ${card.server_build} build` : ""}`,
+    });
+  }
+  choices.push({
+    key: "none",
+    kind: "none",
+    badge: "Manual",
+    title: match && !match.profiles.length ? "Keep my manual values (creator source still recorded)" : "Don't apply a preset — use my manual values",
+    detail: "The profile name, reasoning, context and sampling values below are saved as one profile.",
+  });
+  return choices;
+}
+
+function applyCardDefaultsToForm(card) {
+  const form = el("add-model-form");
+  const buildSelect = el("add-model-build");
+  if (card.server_build && buildSelect.value === addModelBuildAutofill && [...buildSelect.options].some((option) => option.value === card.server_build)) {
+    buildSelect.value = card.server_build;
+    addModelBuildAutofill = card.server_build;
+  }
+  const family = form.elements.namedItem("family");
+  const current = family.value.trim();
+  if (card.family && (!current || current === "Custom" || current === addModelIdentityAutofill.family)) {
+    family.value = card.family;
+    addModelIdentityAutofill.family = card.family;
+  }
+}
+
+function selectPresetChoice(key) {
+  selectedPresetChoiceKey = key;
+  const choice = selectedPresetChoice();
+  currentPresetMatch = choice && choice.kind !== "none"
+    ? {kind: choice.kind, profiles: presetChoiceProfiles(choice)}
+    : null;
+  if (choice?.kind === "card") applyCardDefaultsToForm(choice.card);
+  renderPresetChoiceDetails();
+  updatePresetFieldGuidance();
+}
+
+function renderPresetChoiceDetails() {
+  const choice = selectedPresetChoice();
+  for (const node of el("preset-match-choices").querySelectorAll(".preset-match-choice")) {
+    const input = node.querySelector("input");
+    const selected = input.value === selectedPresetChoiceKey;
+    input.checked = selected;
+    node.classList.toggle("selected", selected);
+  }
+  const source = el("preset-match-source");
+  const sourceEntry = choice?.kind === "exact" || choice?.kind === "library"
+    ? choice.entry
+    : presetMatchResult?.match || null;
+  source.classList.toggle("hidden", !sourceEntry);
+  if (sourceEntry) {
+    source.href = sourceEntry.source.url;
+    source.title = `${sourceEntry.source.publisher} · checked ${sourceEntry.source.checked_at}`;
+  }
+
+  let items = [];
+  if (choice?.kind === "card") {
+    items = choice.card.profiles.map((profile) => presetProfileItem(profile.name, cardProfileText(profile)));
+  } else if (choice?.kind === "exact" || choice?.kind === "library") {
+    items = choice.entry.profiles.map((profile) => presetProfileItem(profile.name, presetSettingText(profile)));
+    if (!items.length) items.push(presetProfileItem("No creator sampling preset published", "The visible manual values will be kept; the creator source will still be recorded."));
+  } else if (presetMatchResult?.match && !presetMatchResult.match.profiles.length) {
+    items.push(presetProfileItem("No creator sampling preset published", "The visible manual values will be kept; the creator source will still be recorded."));
+  }
+  el("preset-match-profiles").replaceChildren(...items);
+  el("preset-match-note").textContent = choice?.kind === "card"
+    ? "Copied profiles bring their own context. The context field above is not used."
+    : "Context is independent of model-card presets and remains at the selected value above.";
+}
+
+function renderPresetMatch(result, key) {
+  presetMatchResult = result;
   currentPresetMatchKey = key;
   const panel = el("preset-match");
-  if (!match) {
+  if (!presetMatchHasSuggestions(result)) {
+    presetChoices = [];
+    selectedPresetChoiceKey = "none";
+    currentPresetMatch = null;
     panel.classList.add("hidden");
+    panel.classList.remove("possible");
+    el("preset-match-choices").replaceChildren();
     el("preset-match-profiles").replaceChildren();
     clearPresetFieldGuidance();
     return;
   }
-  el("preset-match-name").textContent = match.name;
-  const source = el("preset-match-source");
-  source.href = match.source.url;
-  source.title = `${match.source.publisher} · checked ${match.source.checked_at}`;
-  const hasProfiles = match.profiles.length > 0;
-  const isReference = match.preset_status === "reference";
-  el("preset-match-heading").textContent = hasProfiles
-    ? isReference ? "CREATOR REFERENCE SETTINGS FOUND" : "CREATOR PRESETS FOUND"
-    : "KNOWN MODEL FOUND";
-  el("preset-match-choice").classList.toggle("hidden", !hasProfiles);
-  el("preset-match-choice-label").textContent = `Import ${match.profiles.length} ${isReference ? "creator-reference" : "creator-recommended"} ${match.profiles.length === 1 ? "profile" : "profiles"}`;
-  el("use-preset-match").checked = hasProfiles;
-  const profileItems = match.profiles.map((profile) => {
-    const item = document.createElement("div");
-    item.className = "preset-match-profile";
-    const name = document.createElement("strong");
-    name.textContent = profile.name;
+  const match = result.match;
+  presetChoices = buildPresetChoices(result);
+  // An exact creator match is pre-selected as before; a possible match is only ever applied if chosen.
+  const defaultKey = presetChoices.some((choice) => choice.key === "exact") ? "exact" : "none";
+
+  panel.classList.toggle("possible", !match);
+  const isReference = match?.preset_status === "reference";
+  el("preset-match-heading").textContent = match
+    ? match.profiles.length
+      ? isReference ? "CREATOR REFERENCE SETTINGS FOUND" : "CREATOR PRESETS FOUND"
+      : "KNOWN MODEL FOUND"
+    : "POSSIBLY A KNOWN MODEL";
+  const suggestionCount = (result.possible?.length || 0) + (result.cards?.length || 0);
+  el("preset-match-name").textContent = match
+    ? match.name
+    : `Not an exact match — looks similar to ${suggestionCount} known ${suggestionCount === 1 ? "model" : "models"}`;
+  const question = el("preset-match-question");
+  question.textContent = match
+    ? ""
+    : "This file doesn't match a preset exactly. Do you want to apply the presets of one of these similar models?";
+  question.classList.toggle("hidden", Boolean(match));
+
+  el("preset-match-choices").replaceChildren(...presetChoices.map((choice) => {
+    const label = document.createElement("label");
+    label.className = "preset-match-choice";
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "preset-choice";
+    input.value = choice.key;
+    input.addEventListener("change", () => selectPresetChoice(choice.key));
+    const text = document.createElement("span");
+    const title = document.createElement("strong");
+    const badge = document.createElement("span");
+    badge.className = "choice-kind";
+    badge.textContent = choice.badge;
+    title.append(badge, document.createTextNode(choice.title));
     const detail = document.createElement("small");
-    detail.textContent = presetSettingText(profile);
-    item.append(name, detail);
-    return item;
-  });
-  if (!hasProfiles) {
-    const item = document.createElement("div");
-    item.className = "preset-match-profile";
-    const name = document.createElement("strong");
-    name.textContent = "No creator sampling preset published";
-    const detail = document.createElement("small");
-    detail.textContent = "The visible manual values will be kept; the creator source will still be recorded.";
-    item.append(name, detail);
-    profileItems.push(item);
-  }
-  el("preset-match-profiles").replaceChildren(...profileItems);
+    detail.textContent = choice.detail;
+    text.append(title, detail);
+    label.append(input, text);
+    return label;
+  }));
   panel.classList.remove("hidden");
-  updatePresetFieldGuidance();
+  selectPresetChoice(defaultKey);
 }
 
 async function refreshPresetMatch() {
@@ -1517,8 +1727,11 @@ async function refreshPresetMatch() {
   try {
     const result = await request(`/api/preset-library/match?model_path=${encodeURIComponent(modelPath)}&name=${encodeURIComponent(name)}&mmproj_path=${encodeURIComponent(mmprojPath)}`);
     if (key !== presetMatchKey()) return false;
-    renderPresetMatch(result.match, key);
-    return Boolean(result.match);
+    // Keep the user's choice when only the display name changed and the same options came back.
+    const previousKey = selectedPresetChoiceKey;
+    renderPresetMatch(result, key);
+    if (previousKey !== "none" && presetChoices.some((choice) => choice.key === previousKey)) selectPresetChoice(previousKey);
+    return presetMatchHasSuggestions(result);
   } catch (error) {
     if (key === presetMatchKey()) clearPresetMatch();
     toast(error.message, true);
@@ -1560,17 +1773,29 @@ async function submitAddModel(event) {
     if (currentPresetMatchKey !== presetMatchKey()) {
       const found = await refreshPresetMatch();
       if (found) {
-        toast(currentPresetMatch?.profiles.length
-          ? currentPresetMatch.preset_status === "reference"
-            ? "Creator reference settings found — review the choice and submit again"
-            : "Creator presets found — review the choice and submit again"
-          : "Known model found — no creator sampling preset is published");
+        const match = presetMatchResult?.match;
+        toast(match
+          ? match.profiles.length
+            ? match.preset_status === "reference"
+              ? "Creator reference settings found — review the choice and submit again"
+              : "Creator presets found — review the choice and submit again"
+            : "Known model found — review the choice and submit again"
+          : "Possibly a known model — choose whether to apply its presets, then submit again");
         return;
       }
     }
-    const matchedProfileCount = currentPresetMatch?.profiles.length || 0;
-    const applyingPresetProfiles = matchedProfileCount > 0 && el("use-preset-match").checked;
-    if (currentPresetMatch && (applyingPresetProfiles || matchedProfileCount === 0)) payload.preset_id = currentPresetMatch.id;
+    const choice = selectedPresetChoice();
+    const match = presetMatchResult?.match;
+    if (choice?.kind === "exact") {
+      payload.preset_id = choice.entry.id;
+    } else if (choice?.kind === "library") {
+      payload.preset_id = choice.entry.id;
+      payload.preset_confirmed = true;
+    } else if (choice?.kind === "card") {
+      payload.copy_profiles_from = choice.card.id;
+    } else if (match && !match.profiles.length) {
+      payload.preset_id = match.id;
+    }
     const result = await request("/api/models", {method: "POST", body: JSON.stringify(payload)});
     state.catalog = result.catalog;
     state.family = "All";
@@ -1578,13 +1803,13 @@ async function submitAddModel(event) {
     renderCatalog();
     closeAddModel();
     const addedProfiles = result.catalog.filter((item) => item.model_id === result.model.model_id).length;
-    toast(applyingPresetProfiles
-      ? currentPresetMatch?.preset_status === "reference"
-        ? `${result.model.group} added with ${addedProfiles} creator-reference ${addedProfiles === 1 ? "profile" : "profiles"}`
-        : `${result.model.group} added with ${addedProfiles} creator ${addedProfiles === 1 ? "profile" : "profiles"}`
-      : payload.preset_id
-        ? `${result.model.group} added with creator source recorded and manual settings kept`
-        : `${result.model.group} added to the registry`);
+    const plural = addedProfiles === 1 ? "profile" : "profiles";
+    let message = `${result.model.group} added to the registry`;
+    if (choice?.kind === "card") message = `${result.model.group} added with ${addedProfiles} ${plural} copied from ${choice.card.name}`;
+    else if ((choice?.kind === "exact" || choice?.kind === "library") && choice.entry.profiles.length) {
+      message = `${result.model.group} added with ${addedProfiles} ${choice.entry.preset_status === "reference" ? "creator-reference" : "creator"} ${plural}${choice.kind === "library" ? ` from ${choice.entry.name}` : ""}`;
+    } else if (payload.preset_id) message = `${result.model.group} added with creator source recorded and manual settings kept`;
+    toast(message);
   } catch (error) {
     toast(error.message, true);
   } finally {
@@ -1949,7 +2174,6 @@ el("add-model-form").addEventListener("submit", submitAddModel);
 el("browse-model-gguf").addEventListener("click", () => browseForGguf("model"));
 el("browse-projector-gguf").addEventListener("click", () => browseForGguf("projector"));
 el("browse-ple-gguf").addEventListener("click", () => browseForGguf("ple"));
-el("use-preset-match").addEventListener("change", updatePresetFieldGuidance);
 el("add-model-form").elements.namedItem("model_path").addEventListener("change", handleModelPathChange);
 el("add-model-form").elements.namedItem("mmproj_path").addEventListener("change", () => {
   refreshPresetMatch();

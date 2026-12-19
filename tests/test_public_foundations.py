@@ -1111,5 +1111,166 @@ class AdvisorInspectAndOpenCodeTests(unittest.TestCase):
         )
 
 
+def _write_identity_gguf(path: Path, strings: dict[str, str]) -> None:
+    def kv_str(key: str, val: str) -> bytes:
+        kb = key.encode("utf-8")
+        vb = val.encode("utf-8")
+        return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
+
+    entries = [kv_str("general.architecture", "qwen3moe"), *(kv_str(key, value) for key, value in strings.items())]
+    with path.open("wb") as handle:
+        handle.write(b"GGUF")
+        handle.write(struct.pack("<IQQ", 3, 0, len(entries)))
+        for entry in entries:
+            handle.write(entry)
+
+
+class TrayVisibilityAndPossibleMatchTests(unittest.TestCase):
+    PERFORMANCE_128K = {
+        "cache_type_k": "q8_0",
+        "cache_type_v": "q8_0",
+        "batch_size": 2048,
+        "ubatch_size": 2048,
+        "parallel": 1,
+        "fit": "on",
+        "fit_target": 1024,
+        "flash_attention": "on",
+        "gpu_layers": "auto",
+    }
+
+    def _registry(self, root: Path) -> tuple[app.ModelRegistry, Path]:
+        model_file = root / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+        projector = root / "mmproj-Qwen3.6-35B-A3B-F16.gguf"
+        model_file.write_bytes(b"GGUF")
+        projector.write_bytes(b"GGUF")
+        sampling = dict(app.DEFAULT_SAMPLING)
+        card = {
+            "id": "qwen36-card",
+            "name": "Qwen 3.6 35B A3B",
+            "family": "Qwen 3.6",
+            "model_path": str(model_file),
+            "mmproj_path": str(projector),
+            "alias": "qwen36",
+            "quant": "Q4_K_XL",
+            "context": 65536,
+            "mtp_supported": True,
+            "preset_library_id": "qwen36-35b-a3b",
+            "profiles": [
+                {"id": "q36-think", "name": "Thinking", "mode": "Thinking", "vision": False, "reasoning": "on", "sampling": sampling},
+                {
+                    "id": "q36-think-128k",
+                    "name": "Thinking (128K q8_0)",
+                    "mode": "Thinking",
+                    "vision": False,
+                    "reasoning": "on",
+                    "mtp": True,
+                    "context": 131072,
+                    "sampling": sampling,
+                    "performance": dict(self.PERFORMANCE_128K),
+                },
+                {"id": "q36-image", "name": "Image", "mode": "Image", "vision": True, "reasoning": "auto", "sampling": sampling},
+            ],
+        }
+        models_path = root / "models.json"
+        models_path.write_text(json.dumps({"version": 1, "models": [card]}), encoding="utf-8")
+        library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+        return app.ModelRegistry(models_path, library), root
+
+    @staticmethod
+    def _payload(name: str, model_path: Path, **extra) -> dict:
+        return {
+            "name": name,
+            "family": "Test",
+            "model_path": str(model_path),
+            "reasoning": "auto",
+            "defaults": {"context": 32768, "temperature": 0.8},
+            **extra,
+        }
+
+    def test_tray_toggle_hides_a_model_from_the_launch_menu_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, _root = self._registry(Path(tmp))
+            self.assertEqual([item["id"] for item in registry.launch_menu()], ["qwen36-card"])
+            self.assertEqual(registry.update_model_tray("qwen36-card", False)["tray_visible"], False)
+            self.assertEqual(registry.launch_menu(), [])
+            self.assertTrue(all(not item["tray_visible"] for item in registry.catalog()))
+            self.assertTrue(json.loads(registry.path.read_text(encoding="utf-8"))["models"][0]["tray_hidden"])
+            registry.update_model_tray("qwen36-card", True)
+            self.assertEqual(len(registry.launch_menu()), 1)
+            self.assertNotIn("tray_hidden", json.loads(registry.path.read_text(encoding="utf-8"))["models"][0])
+            with self.assertRaises(ValueError):
+                registry.update_model_tray("qwen36-card", "no")
+            with self.assertRaises(KeyError):
+                registry.update_model_tray("missing", True)
+
+    def test_possible_matches_need_a_shared_name_and_a_corroborating_version_or_size(self) -> None:
+        library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+        newer_ornith = "C:/models/Ornith-1.5-9B-Q4_K_M.gguf"
+        self.assertIsNone(library.match(newer_ornith))
+        possible = library.possible_matches(newer_ornith)
+        self.assertEqual(possible[0]["id"], "ornith10")
+        self.assertEqual(possible[0]["kind"], "library")
+        self.assertIn("same size 9B", possible[0]["reasons"])
+        self.assertEqual(library.possible_matches("C:/models/some-random-model-7b.gguf"), [])
+        self.assertEqual(library.possible_matches("C:/models/Qwen-Q4_K_M.gguf"), [])
+        self.assertEqual(library.possible_matches("C:/models/Qwen3.7-35B-A3B-Q4_K_M.gguf")[0]["id"], "qwen36-35b-a3b")
+
+    def test_gguf_metadata_names_feed_possible_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            renamed = Path(tmp) / "my-favourite-finetune.gguf"
+            _write_identity_gguf(renamed, {
+                "general.basename": "Ornith-1.5",
+                "general.size_label": "9B",
+                "general.base_model.0.name": "Ornith 1.0 9B",
+            })
+            names = app.gguf_identity_names(str(renamed))
+            self.assertEqual(names, ["Ornith-1.5 9B", "Ornith 1.0 9B"])
+            library = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+            possible = library.possible_matches(str(renamed), names)
+            self.assertEqual(possible[0]["id"], "ornith10")
+            self.assertTrue(any(reason.startswith("from GGUF metadata") for reason in possible[0]["reasons"]))
+        self.assertEqual(app.gguf_identity_names("C:/does/not/exist.gguf"), [])
+
+    def test_confirmed_possible_match_bypasses_only_the_filename_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, root = self._registry(Path(tmp))
+            newer = root / "Ornith-1.5-9B-Q4_K_M.gguf"
+            newer.write_bytes(b"GGUF")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                registry.add_model(self._payload("Ornith 1.5", newer, preset_id="ornith10"))
+            registry.add_model(self._payload("Ornith 1.5", newer, preset_id="ornith10", preset_confirmed=True))
+            model = next(item for item in registry.data["models"] if item["name"] == "Ornith 1.5")
+            self.assertEqual(model["preset_library_id"], "ornith10")
+            self.assertGreaterEqual(len(model["profiles"]), 2)
+            with self.assertRaisesRegex(ValueError, "no longer exists"):
+                registry.add_model(self._payload("Ornith x", newer, preset_id="missing-entry", preset_confirmed=True))
+
+    def test_copying_a_similar_card_keeps_performance_and_drops_unusable_vision_and_mtp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, root = self._registry(Path(tmp))
+            newer = root / "Qwen3.7-35B-A3B-Q4_K_M.gguf"
+            newer.write_bytes(b"GGUF")
+            cards = registry.similar_cards(str(newer))
+            self.assertEqual(cards[0]["id"], "qwen36-card")
+            self.assertEqual(cards[0]["profiles"][1]["performance"]["cache_type_k"], "q8_0")
+            with self.assertRaisesRegex(ValueError, "not both"):
+                registry.add_model(self._payload("Qwen 3.7", newer, copy_profiles_from="qwen36-card", preset_id="qwen36-35b-a3b"))
+            registry.add_model(self._payload("Qwen 3.7", newer, copy_profiles_from="qwen36-card"))
+            model = next(item for item in registry.data["models"] if item["name"] == "Qwen 3.7")
+            self.assertEqual(model["profiles_copied_from"], "qwen36-card")
+            self.assertEqual(model["context"], 65536)
+            self.assertEqual(model["preset_library_id"], "qwen36-35b-a3b")
+            self.assertEqual([profile["name"] for profile in model["profiles"]], ["Thinking", "Thinking (128K q8_0)"])
+            long_profile = model["profiles"][1]
+            self.assertEqual(long_profile["context"], 131072)
+            self.assertEqual(long_profile["performance"], self.PERFORMANCE_128K)
+            self.assertNotIn("mtp", long_profile)
+            self.assertTrue(all(profile["id"].startswith("user-") for profile in model["profiles"]))
+            with self.assertRaisesRegex(ValueError, "no longer exists"):
+                registry.add_model(self._payload("Qwen x", newer, copy_profiles_from="missing-card"))
+            same_file = registry.similar_cards(registry.data["models"][0]["model_path"])
+            self.assertTrue(same_file[0]["reasons"][0].startswith("this exact file"))
+
+
 if __name__ == "__main__":
     unittest.main()

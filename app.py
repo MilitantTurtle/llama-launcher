@@ -1417,7 +1417,15 @@ def sourcing_guide_payload() -> dict:
 
 
 def _read_gguf_header_summary(path: Path) -> dict:
-    summary = {"architecture": None, "context_length": None, "split_count": 1, "has_mtp": False, "has_ple": False}
+    summary = {
+        "architecture": None,
+        "context_length": None,
+        "split_count": 1,
+        "has_mtp": False,
+        "has_ple": False,
+        "identity": {"base_models": []},
+    }
+    identity_keys = {"general.name", "general.basename", "general.finetune", "general.size_label"}
     try:
         with path.open("rb") as handle:
             if handle.read(4) != b"GGUF":
@@ -1454,13 +1462,20 @@ def _read_gguf_header_summary(path: Path) -> dict:
             for _ in range(min(n_kv, 256)):
                 key = read_str()
                 vtype = struct.unpack("<I", handle.read(4))[0]
+                is_base_model_name = bool(re.fullmatch(r"general\.base_model\.\d+\.name", key))
                 keep = (
                     key in {"general.architecture", "split.count"}
+                    or key in identity_keys
+                    or is_base_model_name
                     or key.endswith((".context_length", ".nextn_predict_layers", ".ple.layers"))
                 )
                 val = read_or_skip(vtype, keep)
                 if key == "general.architecture" and isinstance(val, str):
                     summary["architecture"] = val
+                elif key in identity_keys and isinstance(val, str) and val.strip():
+                    summary["identity"][key] = val.strip()[:200]
+                elif is_base_model_name and isinstance(val, str) and val.strip():
+                    summary["identity"]["base_models"].append(val.strip()[:200])
                 elif key == "split.count" and isinstance(val, int):
                     summary["split_count"] = val
                 elif key.endswith(".context_length") and isinstance(val, int):
@@ -1857,6 +1872,187 @@ def load_config() -> dict:
     return config
 
 
+# --- "Possibly a known model" fuzzy matching -------------------------------------------------
+# Exact preset matching (ModelCardPresetLibrary.match) uses strict filename regexes. When those miss,
+# these helpers compare family names, versions and parameter sizes so Add Model can *ask* whether a
+# similar known model's presets should be applied. Nothing is ever applied without the user choosing it.
+FUZZY_SHARD_PATTERN = re.compile(r"\d{5}[._-]of[._-]\d{5}")
+FUZZY_QUANT_PATTERN = re.compile(
+    r"(?<![a-z0-9])(?:i?q\d(?:_[a-z0-9]+)*|tq\d_\d|f16|bf16|f32|fp16|fp8|ptq1_0|pq2_0|mxfp4|nvfp4)(?![a-z0-9])"
+)
+FUZZY_SIZE_PATTERN = re.compile(r"(?<![a-z0-9])([ae]?)(\d+(?:[._]\d+)?)([bm])(?![a-z0-9])")
+FUZZY_WORD_PATTERN = re.compile(r"([a-z][a-z]+)(?:[\s._-]?v?(\d+(?:[._]\d+)?))?(?![a-z])")
+FUZZY_NOISE_WORDS = frozenset({
+    "gguf", "it", "ud", "xl", "xxs", "xs", "qat", "imatrix", "imat", "hf", "model", "models", "the", "of",
+    "and", "by", "for", "with", "from", "split", "final", "release", "latest", "preview", "dev", "mlx",
+    "awq", "gptq", "exl", "community", "lmstudio", "unsloth", "bartowski", "ggml", "org", "mradermacher",
+    "thebloke", "ibm", "meta", "nvidia", "openai", "google", "microsoft", "mistralai", "openbmb", "ai",
+})
+
+
+def _fuzzy_number(value: str) -> str:
+    value = value.replace("_", ".")
+    while value.endswith(".0"):
+        value = value[:-2]
+    return value
+
+
+def fuzzy_features(text: str) -> dict:
+    normalized = text.lower().replace("\\", " ").replace("/", " ")
+    normalized = FUZZY_SHARD_PATTERN.sub(" ", normalized)
+    normalized = FUZZY_QUANT_PATTERN.sub(" ", normalized)
+    sizes: set[str] = set()
+    active: set[str] = set()
+
+    def take_size(found: re.Match) -> str:
+        prefix, number, unit = found.groups()
+        label = f"{_fuzzy_number(number)}{unit}"
+        if prefix == "a":
+            active.add(label)
+        else:
+            sizes.add(f"{prefix}{label}")
+        return " "
+
+    normalized = FUZZY_SIZE_PATTERN.sub(take_size, normalized)
+    words: list[tuple[str, str | None]] = []
+    for found in FUZZY_WORD_PATTERN.finditer(normalized):
+        word, version = found.group(1), found.group(2)
+        if word in FUZZY_NOISE_WORDS:
+            continue
+        words.append((word, _fuzzy_number(version) if version else None))
+    return {"words": words, "sizes": sizes, "active": active}
+
+
+def fuzzy_score(file_text: str, candidate_text: str) -> tuple[float, list[str]] | None:
+    """Score how much a candidate name looks like the same model as a file name. None = not similar."""
+    file_features = fuzzy_features(file_text)
+    candidate = fuzzy_features(candidate_text)
+    if not file_features["words"] or not candidate["words"]:
+        return None
+    file_versions: dict[str, str | None] = {}
+    for word, version in file_features["words"]:
+        if word not in file_versions or (version and not file_versions[word]):
+            file_versions[word] = version
+    candidate_versions: dict[str, str | None] = {}
+    for word, version in candidate["words"]:
+        if word not in candidate_versions or (version and not candidate_versions[word]):
+            candidate_versions[word] = version
+    candidate_anchor = candidate["words"][0][0]
+    file_anchor = file_features["words"][0][0]
+    if candidate_anchor in file_versions:
+        anchor = candidate_anchor
+    elif file_anchor in candidate_versions:
+        anchor = file_anchor
+    else:
+        return None
+
+    score = 3.0
+    reasons = [f"same model name \u201c{anchor}\u201d"]
+    corroborated = False
+    shared = [word for word in candidate_versions if word in file_versions]
+    versioned = [word for word in [anchor, *shared] if file_versions.get(word) and candidate_versions.get(word)]
+    if versioned:
+        word = versioned[0]
+        file_version, candidate_version = file_versions[word], candidate_versions[word]
+        if file_version == candidate_version:
+            score += 3
+            corroborated = True
+            reasons.append(f"same version {file_version}")
+        elif file_version.split(".")[0] == candidate_version.split(".")[0]:
+            score += 0.5
+            reasons.append(f"close version ({file_version} vs {candidate_version})")
+        else:
+            score -= 1
+            reasons.append(f"different version ({file_version} vs {candidate_version})")
+
+    if file_features["sizes"] and candidate["sizes"]:
+        overlap = file_features["sizes"] & candidate["sizes"]
+        if overlap:
+            score += 2
+            corroborated = True
+            reasons.append(f"same size {', '.join(sorted(item.upper() for item in overlap))}")
+        else:
+            score -= 2
+            reasons.append(
+                f"different size ({'/'.join(sorted(item.upper() for item in file_features['sizes']))} vs "
+                f"{'/'.join(sorted(item.upper() for item in candidate['sizes']))})"
+            )
+    if file_features["active"] and candidate["active"]:
+        if file_features["active"] & candidate["active"]:
+            score += 1
+            corroborated = True
+            reasons.append(f"same active size A{'/'.join(sorted(item.upper() for item in file_features['active']))}")
+        else:
+            score -= 1
+            reasons.append("different active size")
+
+    others = [word for word in candidate_versions if word != anchor]
+    shared_others = [word for word in others if word in file_versions]
+    missing_others = [word for word in others if word not in file_versions]
+    if shared_others:
+        score += min(0.75 * len(shared_others), 2.25)
+        corroborated = True
+        reasons.append(f"also shares {', '.join(shared_others[:3])}")
+    if missing_others:
+        score -= min(0.75 * len(missing_others), 2.25)
+        reasons.append(f"name differs by {', '.join(missing_others[:3])}")
+    if not corroborated or score < 3:
+        return None
+    return score, reasons
+
+
+def fuzzy_file_text(model_path: str) -> str:
+    return Path(model_path.replace("\\", "/")).stem if model_path else ""
+
+
+def fuzzy_texts_for_file(model_path: str, identity_names: list[str] | None = None) -> list[tuple[str, str]]:
+    texts = [("file name", fuzzy_file_text(model_path))]
+    for name in identity_names or []:
+        texts.append((f"GGUF metadata \u201c{name}\u201d", name))
+    return [(label, text) for label, text in texts if text]
+
+
+def best_fuzzy_score(file_texts: list[tuple[str, str]], candidate_texts: list[str]) -> tuple[float, list[str]] | None:
+    best: tuple[float, list[str]] | None = None
+    for label, file_text in file_texts:
+        for candidate_text in candidate_texts:
+            if not candidate_text:
+                continue
+            result = fuzzy_score(file_text, candidate_text)
+            if result is None:
+                continue
+            score, reasons = result
+            if label != "file name":
+                reasons = [*reasons, f"from {label}"]
+            if best is None or score > best[0]:
+                best = (score, reasons)
+    return best
+
+
+def gguf_identity_names(model_path: str) -> list[str]:
+    """Model names recorded in the GGUF header (name, basename + size, base models), for fuzzy matching only."""
+    try:
+        path = Path(model_path)
+        if not path.is_absolute() or path.suffix.lower() != ".gguf" or not path.is_file():
+            return []
+    except (OSError, ValueError):
+        return []
+    identity = _read_gguf_header_summary(path).get("identity") or {}
+    names: list[str] = []
+    basename = identity.get("general.basename")
+    if basename:
+        names.append(" ".join(part for part in (basename, identity.get("general.size_label")) if part))
+    if identity.get("general.name"):
+        names.append(identity["general.name"])
+    names.extend(identity.get("base_models") or [])
+    unique: list[str] = []
+    for name in names:
+        cleaned = str(name).strip()[:120]
+        if cleaned and cleaned.lower() not in {item.lower() for item in unique}:
+            unique.append(cleaned)
+    return unique[:6]
+
+
 class ModelCardPresetLibrary:
     def __init__(self, path: Path):
         self.path = path
@@ -1958,10 +2154,32 @@ class ModelCardPresetLibrary:
             return None
         return copy.deepcopy(entry)
 
+    def get(self, preset_id: str) -> dict | None:
+        """A library entry by id with no filename check: only for a possible match the user confirmed."""
+        entry = self._by_id.get(preset_id)
+        return copy.deepcopy(entry) if entry is not None else None
+
+    def possible_matches(self, model_path: str, identity_names: list[str] | None = None, limit: int = 3) -> list[dict]:
+        """Entries whose names look like this file even though no strict pattern matched."""
+        file_texts = fuzzy_texts_for_file(model_path, identity_names)
+        found: list[dict] = []
+        for entry in self.entries:
+            result = best_fuzzy_score(file_texts, [entry["name"]])
+            if result is None:
+                continue
+            score, reasons = result
+            found.append({**self._public_entry(entry), "kind": "library", "score": round(score, 2), "reasons": reasons})
+        found.sort(key=lambda item: item["score"], reverse=True)
+        return found[:limit]
+
     def public_match(self, model_path: str, name: str = "", mmproj_path: str = "") -> dict | None:
         entry = self.match(model_path, name, mmproj_path)
         if entry is None:
             return None
+        return self._public_entry(entry)
+
+    @staticmethod
+    def _public_entry(entry: dict) -> dict:
         return {
             "id": entry["id"],
             "name": entry["name"],
@@ -2032,6 +2250,8 @@ class ModelRegistry:
             raise ValueError(f"{model['id']}.mtp_supported must be true or false")
         if "mtp_draft_n_max" in model:
             draft_max = model["mtp_draft_n_max"]
+        if not isinstance(model.get("tray_hidden", False), bool):
+            raise ValueError(f"{model['id']}.tray_hidden must be true or false")
             if not isinstance(draft_max, int) or isinstance(draft_max, bool) or not 1 <= draft_max <= 16:
                 raise ValueError(f"{model['id']}.mtp_draft_n_max must be a whole number from 1 to 16")
         environment = model.get("environment", {})
@@ -2100,6 +2320,7 @@ class ModelRegistry:
                 LOGGER.exception("Model registry change hook failed")
 
     def launch_menu(self) -> list[dict]:
+        """Models and their profiles, for the tray's Launch submenu (models hidden from the tray are left out)."""
         with self.lock:
             return [
                 {
@@ -2111,7 +2332,93 @@ class ModelRegistry:
                     ],
                 }
                 for model in self.data["models"]
+                if not model.get("tray_hidden", False)
             ]
+
+    def _write_registry(self, updated: dict) -> None:
+        """Validate, back up the current models.json, write atomically, and reload. Caller holds self.lock."""
+        profile_ids: set[str] = set()
+        for item in updated["models"]:
+            self._validate_model(item, profile_ids)
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        shutil.copy2(self.path, self.backup_dir / f"models-{stamp}.json")
+        temp_path = self.path.with_suffix(".json.tmp")
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(updated, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, self.path)
+        self.reload()
+
+    def update_model_tray(self, model_id, visible) -> dict:
+        if not isinstance(model_id, str) or not model_id:
+            raise ValueError("A model id is required")
+        if not isinstance(visible, bool):
+            raise ValueError("visible must be true or false")
+        with self.lock:
+            updated = copy.deepcopy(self.data)
+            model = next((item for item in updated["models"] if item["id"] == model_id), None)
+            if model is None:
+                raise KeyError("Unknown model")
+            if visible:
+                model.pop("tray_hidden", None)
+            else:
+                model["tray_hidden"] = True
+            self._write_registry(updated)
+            LOGGER.info("Updated model tray visibility: id=%s visible=%s", model_id, visible)
+            return {"id": model_id, "name": model["name"], "tray_visible": visible}
+
+    def similar_cards(self, model_path: str, identity_names: list[str] | None = None, limit: int = 3) -> list[dict]:
+        """Registered model cards that look like the same model, so their profiles can be copied."""
+        file_texts = fuzzy_texts_for_file(model_path, identity_names)
+        with self.lock:
+            models = copy.deepcopy(self.data["models"])
+        target = os.path.normcase(os.path.normpath(model_path)) if model_path else ""
+        candidates: list[dict] = []
+        for model in models:
+            card_texts = [model["name"], fuzzy_file_text(model["model_path"])]
+            result = best_fuzzy_score(file_texts, card_texts)
+            if result is None:
+                continue
+            score, reasons = result
+            if target and os.path.normcase(os.path.normpath(model["model_path"])) == target:
+                reasons = ["this exact file is already registered as this card", *reasons]
+                score += 5
+            candidates.append({
+                "kind": "card",
+                "id": model["id"],
+                "name": model["name"],
+                "family": model["family"],
+                "model_file": Path(model["model_path"]).name,
+                "server_build": model.get("server_build", "default"),
+                "mtp_supported": bool(model.get("mtp_supported", False)),
+                "context": model["context"],
+                "preset_library_id": model.get("preset_library_id"),
+                "score": round(score, 2),
+                "reasons": reasons,
+                "profiles": [
+                    {
+                        "name": profile["name"],
+                        "mode": profile["mode"],
+                        "reasoning": profile.get("reasoning"),
+                        "vision": bool(profile.get("vision")),
+                        "mtp": bool(profile.get("mtp", False)),
+                        "context": profile.get("context", model["context"]),
+                        "sampling": profile["sampling"],
+                        "generation": {
+                            key: profile[key]
+                            for key in ("n_predict", "reasoning_budget", "reasoning_preserve")
+                            if key in profile
+                        },
+                        "performance": copy.deepcopy(profile.get("performance")),
+                    }
+                    for profile in model["profiles"]
+                ],
+            })
+        candidates.sort(key=lambda item: item["score"], reverse=True)
+        return candidates[:limit]
 
     def catalog(self) -> list[dict]:
         with self.lock:
@@ -2143,6 +2450,7 @@ class ModelRegistry:
                         "server_build": model.get("server_build", "default"),
                         "mtp_supported": bool(model.get("mtp_supported", False)),
                         "mtp": bool(profile.get("mtp", False)),
+                        "tray_visible": not model.get("tray_hidden", False),
                     })
             return items
 
@@ -2410,11 +2718,35 @@ class ModelRegistry:
         preset_id = payload.get("preset_id")
         if preset_id is not None and (not isinstance(preset_id, str) or not preset_id):
             raise ValueError("preset_id must be a non-empty string")
-        preset = self.preset_library.match_for_id(preset_id, model_path, name.strip(), mmproj_path or "") if preset_id else None
-        if preset_id and preset is None:
-            raise ValueError("The selected creator preset does not match this model")
+        preset_confirmed = payload.get("preset_confirmed", False)
+        if not isinstance(preset_confirmed, bool):
+            raise ValueError("preset_confirmed must be true or false")
+        copy_from_id = payload.get("copy_profiles_from")
+        if copy_from_id is not None and (not isinstance(copy_from_id, str) or not copy_from_id):
+            raise ValueError("copy_profiles_from must be a model id")
+        if copy_from_id and preset_id:
+            raise ValueError("Choose either creator presets or another card's profiles, not both")
+        if preset_id and preset_confirmed:
+            # The user confirmed a "possibly known model" suggestion, so the strict filename check is skipped.
+            preset = self.preset_library.get(preset_id)
+            if preset is None:
+                raise ValueError("The selected creator preset no longer exists")
+        else:
+            preset = self.preset_library.match_for_id(preset_id, model_path, name.strip(), mmproj_path or "") if preset_id else None
+            if preset_id and preset is None:
+                raise ValueError("The selected creator preset does not match this model")
 
         with self.lock:
+            copy_source = None
+            if copy_from_id:
+                copy_source = next((item for item in self.data["models"] if item["id"] == copy_from_id), None)
+                if copy_source is None:
+                    raise ValueError("The card to copy profiles from no longer exists")
+                copy_source = copy.deepcopy(copy_source)
+                context = copy_source["context"]
+                source_preset_id = copy_source.get("preset_library_id")
+                if source_preset_id:
+                    preset = self.preset_library.get(source_preset_id)
             existing_model_ids = {model["id"] for model in self.data["models"]}
             existing_profile_ids = set(self._profiles)
             base_id = slugify(name)
@@ -2436,7 +2768,21 @@ class ModelRegistry:
                 return candidate
 
             profiles: list[dict] = []
-            if preset and preset["profiles"]:
+            if copy_source is not None:
+                source_profiles = copy_source["profiles"]
+                if not mmproj_path:
+                    # Image-only profiles make no sense without a projector; keep them only if nothing else is left.
+                    source_profiles = [item for item in source_profiles if not item.get("vision")] or source_profiles
+                for source_profile in source_profiles:
+                    profile = copy.deepcopy(source_profile)
+                    profile["id"] = unique_profile_id(source_profile["name"])
+                    profile["vision"] = bool(source_profile.get("vision")) and bool(mmproj_path)
+                    if not mtp_supported:
+                        profile.pop("mtp", None)
+                    if no_mmap:
+                        profile["no_mmap"] = True
+                    profiles.append(profile)
+            elif preset and preset["profiles"]:
                 for library_profile in preset["profiles"]:
                     profile_sampling = dict(sampling)
                     profile_sampling.update(normalize_options(library_profile["sampling"]))
@@ -2490,6 +2836,8 @@ class ModelRegistry:
             if preset:
                 model["preset_library_id"] = preset["id"]
                 model["preset_source_url"] = preset["source"]["url"]
+            if copy_source is not None:
+                model["profiles_copied_from"] = copy_source["id"]
             profile_ids = set(existing_profile_ids)
             self._validate_model(model, profile_ids)
 
@@ -2507,7 +2855,10 @@ class ModelRegistry:
             os.replace(temp_path, self.path)
             self.reload()
             first_profile_id = profiles[0]["id"]
-            LOGGER.info("Added model: id=%s profiles=%s preset=%s path=%s", model_id, len(profiles), preset_id, model_path)
+            LOGGER.info(
+                "Added model: id=%s profiles=%s preset=%s confirmed=%s copied_from=%s path=%s",
+                model_id, len(profiles), preset["id"] if preset else None, preset_confirmed, copy_from_id, model_path,
+            )
             return next(item for item in self.catalog() if item["id"] == first_profile_id)
 
 
@@ -3604,7 +3955,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not model_path or len(model_path) > 1000 or len(mmproj_path) > 1000 or len(name) > 100:
                 self._error(HTTPStatus.BAD_REQUEST, "A valid model_path is required")
                 return
-            self._json(HTTPStatus.OK, {"match": self.server.registry.preset_library.public_match(model_path, name, mmproj_path)})
+            library = self.server.registry.preset_library
+            identity_names = gguf_identity_names(model_path)
+            match = library.public_match(model_path, name, mmproj_path)
+            self._json(HTTPStatus.OK, {
+                "match": match,
+                # Only suggested when no strict pattern matched; the UI asks before applying any of these.
+                "possible": [] if match else library.possible_matches(model_path, identity_names),
+                "cards": self.server.registry.similar_cards(model_path, identity_names),
+                "identity_names": identity_names,
+            })
             return
         if route == "/api/catalog":
             self._json(HTTPStatus.OK, self.server.registry.catalog())
@@ -3781,6 +4141,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if build_id != "default" and build_id not in self.server.config.get("_server_builds", {}):
                     raise ValueError(f"Unknown llama.cpp build: {build_id}")
                 item = self.server.registry.update_model_build(body.get("id"), build_id)
+                self._json(HTTPStatus.OK, {"model": item, "catalog": self.server.registry.catalog()})
+                return
+            if route == "/api/models/tray":
+                # Tray visibility only affects the tray's Launch submenu, so it is safe while a model runs.
+                item = self.server.registry.update_model_tray(body.get("id"), body.get("visible"))
                 self._json(HTTPStatus.OK, {"model": item, "catalog": self.server.registry.catalog()})
                 return
             if route == "/api/models/group":

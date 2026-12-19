@@ -414,6 +414,18 @@ pre { min-height: 170px; max-height: 400px; margin: 0; padding: 18px; overflow: 
 .preset-match-choice span { display: grid; gap: 4px; }
 .preset-match-choice strong { color: #b9f3dd; font-size: .78rem; }
 .preset-match-choice small, .preset-match > p { margin: 0; color: var(--muted); font-size: .69rem; line-height: 1.45; }
+.preset-match.possible { border-color: rgba(251,191,36,.32); background: rgba(74,60,24,.16); }
+.preset-match.possible .preset-match-header a { color: #fcd34d; }
+.preset-match > p.preset-match-question { color: #fde68a; font-size: .76rem; font-weight: 700; }
+.preset-match-choices { display: grid; gap: 7px; }
+.preset-match-choice { background: rgba(255,255,255,.03); border: 1px solid transparent; }
+.preset-match-choice.selected { border-color: rgba(110,231,183,.32); background: rgba(110,231,183,.07); }
+.preset-match.possible .preset-match-choice.selected { border-color: rgba(251,191,36,.38); background: rgba(251,191,36,.07); }
+.preset-match.possible .preset-match-choice strong { color: #fde68a; }
+.preset-match-choice .choice-kind { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 6px; color: var(--muted); background: rgba(255,255,255,.06); font-size: .62rem; font-weight: 800; letter-spacing: .03em; text-transform: uppercase; }
+.tray-badge { color: #9ca3af; background: rgba(156,163,175,.1); }
+.tray-switch { min-height: 35px; }
+.tray-switch em { min-width: 48px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
 .preset-save-card { width: min(590px, 100%); }
 .preset-save-body { display: grid; gap: 16px; }
