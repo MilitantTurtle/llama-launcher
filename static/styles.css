@@ -249,6 +249,9 @@ h1 span { color: var(--violet); }
 .user-badge { color: #c4b5fd; background: rgba(167,139,250,.1); }
 .build-badge { color: #fcd34d; background: rgba(251,191,36,.1); }
 .ple-badge { color: #6ee7b7; background: rgba(110,231,183,.11); }
+.strata-badge { color: #c4b5fd; background: rgba(167,139,250,.13); }
+.profile-toggle.strata-profile { box-shadow: inset 0 -2px 0 rgba(167,139,250,.7); }
+.strata-control small { display: block; margin-top: 4px; opacity: .75; }
 .mtp-control.enabled { border-color: rgba(110,231,183,.3); background: rgba(110,231,183,.05); }
 .build-select { min-height: 35px; max-width: 220px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; outline: 0; color: var(--text); background: #151923; font-size: .74rem; font-weight: 700; cursor: pointer; }
 .build-select:focus { border-color: rgba(251,191,36,.45); }
@@ -321,6 +324,7 @@ h1 span { color: var(--violet); }
 .selected-profile-summary strong { font-size: .9rem; }
 .selected-profile-summary small { color: var(--muted); font-size: .72rem; }
 .card-actions { display: flex; gap: 7px; }
+.profile-panel > .card-actions { flex-wrap: wrap; justify-content: flex-end; align-items: center; padding: 2px 0; }
 .state-label { color: #626979; font-size: .7rem; font-weight: 800; text-transform: uppercase; letter-spacing: .08em; }
 .state-label.live { color: var(--green); }
 .launch-button { min-height: 35px; padding: 0 13px; font-size: .74rem; }

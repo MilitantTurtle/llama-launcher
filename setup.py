@@ -209,9 +209,11 @@ def detect_opencode_defaults() -> tuple[str, str]:
     app_candidate = ""
     if os.name == "nt":
         local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
-        exe = local_app / "OpenCode" / "OpenCode.exe"
-        if exe.is_file():
-            app_candidate = str(exe)
+        # OpenCode's installer has used both folders, and its December 2026 update renamed OpenCode.exe.
+        for folder in (local_app / "Programs" / "OpenCode", local_app / "OpenCode"):
+            for name in ("opencode-desktop.exe", "OpenCode.exe"):
+                if not app_candidate and (folder / name).is_file():
+                    app_candidate = str(folder / name)
     return config_candidate, app_candidate
 
 
@@ -311,19 +313,25 @@ def save_setup(
     prismml_executable = resolve_llama_server(prismml_location) if prismml_location.strip() else None
     if opencode_sync and not opencode_config_path.strip():
         raise ValueError("Enter an OpenCode config path or disable OpenCode sync")
-    write_json_atomic(
-        CONFIG_PATH,
-        build_config(
-            executable,
-            username,
-            password,
-            device,
-            prismml_executable=prismml_executable,
-            opencode_sync=opencode_sync,
-            opencode_config_path=opencode_config_path,
-            opencode_app_path=opencode_app_path,
-        ),
+    config = build_config(
+        executable,
+        username,
+        password,
+        device,
+        prismml_executable=prismml_executable,
+        opencode_sync=opencode_sync,
+        opencode_config_path=opencode_config_path,
+        opencode_app_path=opencode_app_path,
     )
+    # Settings the wizard does not ask about (the optional Strata engine) survive running it again.
+    if CONFIG_PATH.is_file():
+        try:
+            previous = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            previous = None
+        if isinstance(previous, dict) and isinstance(previous.get("strata"), dict):
+            config["strata"] = previous["strata"]
+    write_json_atomic(CONFIG_PATH, config)
     if not MODELS_PATH.exists():
         write_json_atomic(MODELS_PATH, {"version": 1, "models": []})
     if SETTINGS_PATH.is_file():

@@ -42,6 +42,7 @@ let addModelMtpAutofill = false;
 let currentGuideTab = "advisor";
 // Quant types only PrismML's llama.cpp fork can load (stock llama.cpp rejects them).
 const PRISM_ONLY_QUANT = /(?:^|[-_.])(?:PTQ1_0|PQ2_0)(?:[-_.]|\.gguf$|$)/i;
+const PRISM_ONLY_FILE = /(?:^|[^a-z0-9])(?:PTQ1_0|PQ2_0)(?![a-z0-9])/i;   // a card's quant label, e.g. "PTQ1_0 (ternary)"
 
 function serverBuildLabel(buildId) {
   const build = state.serverBuilds.find((item) => item.id === buildId);
@@ -79,7 +80,7 @@ async function changeModelBuild(model, buildId) {
     });
     state.catalog = result.catalog;
     renderCatalog();
-    toast(`${model.name} now launches with ${serverBuildLabel(buildId)}`);
+    toast(`${model.name} now launches with ${buildId === "strata" ? "the Strata engine" : serverBuildLabel(buildId)}`);
   } catch (error) {
     toast(error.message, true);
     renderCatalog();
@@ -396,11 +397,15 @@ function modelsFromCatalog() {
         ple: profile.ple,
         source: profile.source,
         serverBuild: profile.server_build || "default",
+        hasStrata: false,
+        engine: profile.model_engine || "llama.cpp",
+        strataAvailable: Boolean(profile.strata_available),
         trayVisible: profile.tray_visible !== false,
         profiles: [],
       });
     }
     models.get(profile.model_id).profiles.push(profile);
+    if (profile.engine === "strata") models.get(profile.model_id).hasStrata = true;
   });
   return [...models.values()];
 }
@@ -461,8 +466,12 @@ function modelCard(model) {
   const running = state.status.status === "running";
   const activeProfile = running ? model.profiles.find((profile) => profile.id === state.status.id) : null;
   const active = Boolean(activeProfile);
-  const selectedId = activeProfile?.id || state.selectedProfiles[model.id] || model.profiles[0].id;
-  const selected = model.profiles.find((profile) => profile.id === selectedId) || model.profiles[0];
+  // Show the profiles of the engine chosen in the card's build menu (the running profile's engine while it runs).
+  const viewEngine = activeProfile ? (activeProfile.engine || "llama.cpp") : model.engine;
+  const engineProfiles = model.profiles.filter((profile) => (profile.engine || "llama.cpp") === viewEngine);
+  const shownProfiles = engineProfiles.length ? engineProfiles : model.profiles;
+  const selectedId = activeProfile?.id || state.selectedProfiles[model.id] || shownProfiles[0].id;
+  const selected = shownProfiles.find((profile) => profile.id === selectedId) || shownProfiles[0];
   state.selectedProfiles[model.id] = selected.id;
   if (active) state.expandedModels.delete(model.id);
   const expanded = active ? !state.collapsedActiveModels.has(model.id) : state.expandedModels.has(model.id);
@@ -478,11 +487,12 @@ function modelCard(model) {
       <span class="model-mark">${escapeHtml(modelMarkForFamily(model.family))}</span>
       <span class="model-copy">
         <strong>${escapeHtml(model.name)}</strong>
-        <small>${escapeHtml(model.quant)} · ${model.profiles.length} ${model.profiles.length === 1 ? "profile" : "profiles"}</small>
+        <small>${escapeHtml(model.quant)} · ${shownProfiles.length} ${shownProfiles.length === 1 ? "profile" : "profiles"}${model.strataAvailable ? ` · ${viewEngine === "strata" ? "Strata" : "llama.cpp"}` : ""}</small>
       </span>
     </span>
     <span class="model-summary-meta">
       ${model.serverBuild !== "default" ? `<span class="badge build-badge" title="${escapeHtml(serverBuildLabel(model.serverBuild))}">${escapeHtml(model.serverBuild.toUpperCase())}</span>` : ""}
+      ${model.hasStrata ? '<span class="badge strata-badge" title="Has profiles that run on the Strata engine">STRATA</span>' : ""}
       ${model.ple ? '<span class="badge ple-badge" title="Separate N-gram / PLE shard attached">PLE</span>' : ""}
       ${model.trayVisible ? "" : '<span class="badge tray-badge" title="Hidden from the Windows tray Launch menu">NO TRAY</span>'}
       ${model.source === "user" ? '<span class="badge user-badge">USER</span>' : ""}
@@ -513,12 +523,15 @@ function modelCard(model) {
   const toggles = document.createElement("div");
   toggles.className = "profile-toggle-row";
   toggles.setAttribute("aria-label", `${model.name} profiles`);
-  model.profiles.forEach((profile) => {
+  shownProfiles.forEach((profile) => {
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = `profile-toggle${profile.id === selected.id ? " selected" : ""}`;
     toggle.setAttribute("aria-pressed", String(profile.id === selected.id));
     toggle.innerHTML = `<span>${escapeHtml(modeIcon(profile.mode))}</span>${escapeHtml(profile.name.split(/\s+[\u2014-]\s+/).at(-1))}`;
+    if (profile.engine === "strata") {
+      toggle.classList.add("strata-profile");
+    }
     toggle.addEventListener("click", () => {
       state.selectedProfiles[model.id] = profile.id;
       presetOptions(profile, true);
@@ -563,7 +576,9 @@ function modelCard(model) {
     mtpControl.innerHTML = `
       <div class="projector-copy">
         <span class="section-label">SPECULATIVE DECODING</span>
-        <strong title="Uses the model's built-in multi-token-prediction head to draft tokens. Needs a little extra VRAM.">MTP draft head (--spec-type draft-mtp)</strong>
+        ${selected.engine === "strata"
+          ? '<strong title="Strata\'s prepared MTP drafter. About 0.5 GB of VRAM; roughly +20% decode speed.">Strata MTP drafter</strong>'
+          : '<strong title="Uses the model\'s built-in multi-token-prediction head to draft tokens. Needs a little extra VRAM.">MTP draft head (--spec-type draft-mtp)</strong>'}
       </div>`;
     const mtpSwitch = document.createElement("label");
     mtpSwitch.className = "vision-switch";
@@ -822,6 +837,20 @@ function modelCard(model) {
   performanceControls.appendChild(performanceActions);
   updatePerformanceState();
   performancePanel.append(performanceSummary, performanceControls);
+  let strataPanel = null;
+  if (selected.engine === "strata") {
+    // llama.cpp's batch / KV / GPU-layer settings do not apply to Strata; show the engine's own settings instead.
+    performancePanel.hidden = true;
+    const tuning = selected.strata || {};
+    strataPanel = document.createElement("div");
+    strataPanel.className = "projector-control strata-control enabled";
+    strataPanel.innerHTML = `
+      <div class="projector-copy">
+        <span class="section-label">ENGINE</span>
+        <strong>Strata · KV ${escapeHtml(String(tuning.kv || "int8"))} · ${escapeHtml(String(tuning.kv_resident || 16384))} tokens resident in VRAM · prefill ${escapeHtml(String(tuning.prefill || 4096))} · effort ${escapeHtml(String(tuning.effort || "high"))}</strong>
+        <small>Served by Strata's own server on the model port. Context and sampling above apply; output tokens and reasoning history are left to the client.</small>
+      </div>`;
+  }
 
   const selection = document.createElement("div");
   selection.className = "selected-profile-summary";
@@ -841,12 +870,40 @@ function modelCard(model) {
   groupModelButton.disabled = running;
   groupModelButton.addEventListener("click", () => openGroupModel(model));
   actions.appendChild(groupModelButton);
-  if (state.serverBuilds.length > 1 || model.serverBuild !== "default") {
+  if (state.serverBuilds.length > 1 || model.serverBuild !== "default" || model.strataAvailable) {
     const buildSelect = document.createElement("select");
     buildSelect.className = "build-select";
-    buildSelect.setAttribute("aria-label", `${model.name} llama.cpp build`);
-    buildSelect.title = "llama.cpp build used to launch this model";
+    buildSelect.setAttribute("aria-label", `${model.name} engine or llama.cpp build`);
+    buildSelect.title = "Engine used to launch this model: a llama.cpp build, or Strata";
     fillServerBuildSelect(buildSelect, model.serverBuild);
+    if (model.strataAvailable) {
+      const strataOption = document.createElement("option");
+      strataOption.value = "strata";
+      strataOption.textContent = "Strata engine";
+      strataOption.title = "Strata's own server, from this card's prepared Strata files";
+      buildSelect.appendChild(strataOption);
+      if (viewEngine === "strata") buildSelect.value = "strata";
+    }
+    // Grey out choices this card has no profiles for: Strata without Strata profiles, every llama.cpp build when
+    // the card only has Strata profiles, and a special build (PrismML) the card's file does not need.
+    const hasLlamaProfiles = model.profiles.some((profile) => (profile.engine || "llama.cpp") === "llama.cpp");
+    const prismOnly = PRISM_ONLY_FILE.test(model.quant || "");
+    [...buildSelect.options].forEach((option) => {
+      let reason = "";
+      if (option.value === "strata") {
+        if (!model.hasStrata) reason = "this card has no Strata profiles";
+      } else if (!hasLlamaProfiles) {
+        reason = "this card has no llama.cpp profiles";
+      } else if (option.value === "default" && prismOnly) {
+        reason = "this file needs the PrismML build";
+      } else if (option.value !== "default" && option.value !== model.serverBuild && !(option.value === "prismml" && prismOnly)) {
+        reason = "not needed for this file";
+      }
+      if (reason && option.value !== buildSelect.value) {
+        option.disabled = true;
+        option.title = `Unavailable: ${reason}`;
+      }
+    });
     buildSelect.disabled = running;
     buildSelect.addEventListener("change", () => changeModelBuild(model, buildSelect.value));
     actions.appendChild(buildSelect);
@@ -925,12 +982,11 @@ function modelCard(model) {
     });
   }
   actions.appendChild(launchButton);
-  selection.appendChild(actions);
 
   const stateLabel = document.createElement("span");
   stateLabel.className = `state-label${active ? " live" : ""}`;
   stateLabel.textContent = active ? "● Live" : "Ready";
-  panel.append(toggles, projectorControl, ...(mtpControl ? [mtpControl] : []), settings, generationPanel, performancePanel, selection, stateLabel);
+  panel.append(toggles, projectorControl, ...(mtpControl ? [mtpControl] : []), ...(strataPanel ? [strataPanel] : []), settings, generationPanel, performancePanel, selection, actions, stateLabel);
   card.appendChild(panel);
   return card;
 }

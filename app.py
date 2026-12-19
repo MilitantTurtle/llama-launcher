@@ -72,6 +72,53 @@ PERFORMANCE_KEYS = (
 )
 GENERATION_KEYS = ("n_predict", "reasoning", "reasoning_budget", "reasoning_preserve")
 MTP_DEFAULT_DRAFT_N_MAX = 3
+# Strata engine (optional, a second inference engine beside llama.cpp). A profile with "engine": "strata" is served
+# by Strata's own server (python -m serve.server) on the same model port, from files prepared once by Strata's tools
+# (the trunk-view GGUF, the pack and the MTP drafter runtime). The trunk view is a normal GGUF that llama.cpp also
+# loads, so one file can serve both engines. Off until config.json sets strata.control_dir.
+ENGINES = ("llama.cpp", "strata")
+STRATA_ENGINE_REFERENCE = "component:strata-q4-lite"
+STRATA_ARCH = "qwen4exp_q4_lite"
+STRATA_DEFAULT_MTP_SPEC = 3
+STRATA_DEFAULT_OUTSIDE_PORT = 8091
+STRATA_KV_TYPES = ("int8", "f16")
+STRATA_EFFORTS = ("low", "high", "xhigh")
+STRATA_OPTION_DEFAULTS = {
+    "kv": "int8",
+    "kv_resident": 16384,
+    "prefill": 4096,
+    "vram_reserve_mib": 512,
+    "expert_cache": "auto",
+    "effort": "high",
+}
+
+
+def profile_engine(profile: dict) -> str:
+    return profile.get("engine") or "llama.cpp"
+
+
+def profile_mtp_available(model: dict, profile: dict) -> bool:
+    """MTP for this profile: Strata needs the card's prepared drafter runtime, llama.cpp the in-file MTP head."""
+    if profile_engine(profile) == "strata":
+        return bool((model.get("strata") or {}).get("mtp_path"))
+    return bool(model.get("mtp_supported", False))
+
+
+def model_engine(model: dict) -> str:
+    """The engine chosen for a card in its build menu: "strata" (only with a strata block), else llama.cpp."""
+    return "strata" if model.get("engine") == "strata" and model.get("strata") else "llama.cpp"
+
+
+def engine_profiles(model: dict) -> list[dict]:
+    """The card's profiles for its chosen engine (all profiles when it has none for that engine)."""
+    engine = model_engine(model)
+    return [profile for profile in model["profiles"] if profile_engine(profile) == engine] or list(model["profiles"])
+
+
+def strata_options(profile: dict) -> dict:
+    return {**STRATA_OPTION_DEFAULTS, **(profile.get("strata") or {})}
+
+
 SERVER_BUILD_ID_PATTERN = r"[a-z0-9][a-z0-9-]{0,31}"
 OPENCODE_PROVIDER_ID = "launchpad"
 CUSTOM_OPTION_SPECS = {
@@ -247,7 +294,7 @@ def load_server_builds(raw_builds) -> dict[str, dict]:
         raise ValueError("server.builds must be a JSON object")
     builds: dict[str, dict] = {}
     for build_id, spec in raw_builds.items():
-        if not isinstance(build_id, str) or build_id == "default" or not re.fullmatch(SERVER_BUILD_ID_PATTERN, build_id):
+        if not isinstance(build_id, str) or build_id in ("default", "strata") or not re.fullmatch(SERVER_BUILD_ID_PATTERN, build_id):
             raise ValueError(f"Invalid server build id: {build_id!r}")
         if not isinstance(spec, dict):
             raise ValueError(f"server.builds.{build_id} must be a JSON object")
@@ -295,6 +342,22 @@ def load_opencode_settings(raw_opencode: dict | None, user_settings: dict | None
         "app": app_path,
         "sync": sync_flag,
     }
+
+
+OPENCODE_APP_NAMES = ("opencode-desktop.exe", "OpenCode.exe")
+
+
+def resolve_opencode_app(configured: str) -> str | None:
+    """The configured OpenCode desktop exe, else another known name in the same folder (OpenCode's updates
+    renamed OpenCode.exe to opencode-desktop.exe in December 2026)."""
+    path = Path(configured)
+    if path.is_file():
+        return str(path)
+    for name in OPENCODE_APP_NAMES:
+        candidate = path.parent / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def strip_jsonc(text: str) -> tuple[str, bool]:
@@ -2236,6 +2299,55 @@ class ModelRegistry:
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError(f"{label} must be a list of strings")
 
+    @staticmethod
+    def _validate_strata_block(model_id: str, strata) -> None:
+        """The card's Strata files: trunk_path (the trunk-view GGUF), pack_path (iq_pack output with the tokenizer),
+        and optionally expert_profile, mtp_path (drafter runtime folder), mtp_spec and model_name."""
+        if not isinstance(strata, dict):
+            raise ValueError(f"{model_id}.strata must be an object")
+        unknown = set(strata) - {"trunk_path", "pack_path", "expert_profile", "mtp_path", "mtp_spec", "model_name"}
+        if unknown:
+            raise ValueError(f"{model_id}.strata has unknown keys: {', '.join(sorted(unknown))}")
+        ModelRegistry._validate_path(strata.get("trunk_path"), f"{model_id} Strata trunk view")
+        pack = strata.get("pack_path")
+        if not isinstance(pack, str) or not Path(pack).is_absolute():
+            raise ValueError(f"{model_id}.strata.pack_path must be an absolute folder path")
+        if not (Path(pack) / "native_experts.txt").is_file() or not (Path(pack) / "tokenizer" / "vocab.json").is_file():
+            raise FileNotFoundError(f"{model_id} Strata pack is incomplete or missing: {pack}")
+        profile_file = strata.get("expert_profile")
+        if profile_file not in (None, "") and (not isinstance(profile_file, str) or not Path(profile_file).is_file()):
+            raise FileNotFoundError(f"{model_id} Strata expert profile not found: {profile_file}")
+        mtp_path = strata.get("mtp_path")
+        if mtp_path not in (None, "") and (not isinstance(mtp_path, str) or not (Path(mtp_path) / "experts.bin").is_file()):
+            raise FileNotFoundError(f"{model_id} Strata MTP drafter runtime not found: {mtp_path}")
+        spec = strata.get("mtp_spec", STRATA_DEFAULT_MTP_SPEC)
+        if not isinstance(spec, int) or isinstance(spec, bool) or not 1 <= spec <= 8:
+            raise ValueError(f"{model_id}.strata.mtp_spec must be a whole number from 1 to 8")
+        name = strata.get("model_name")
+        if name is not None and (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", name)):
+            raise ValueError(f"{model_id}.strata.model_name must be a plain model id")
+
+    @staticmethod
+    def _validate_strata_options(profile_id: str, options) -> None:
+        if options is None:
+            return
+        if not isinstance(options, dict):
+            raise ValueError(f"{profile_id}.strata must be an object")
+        unknown = set(options) - set(STRATA_OPTION_DEFAULTS)
+        if unknown:
+            raise ValueError(f"{profile_id}.strata has unknown keys: {', '.join(sorted(unknown))}")
+        merged = {**STRATA_OPTION_DEFAULTS, **options}
+        if merged["kv"] not in STRATA_KV_TYPES:
+            raise ValueError(f"{profile_id}.strata.kv must be one of: {', '.join(STRATA_KV_TYPES)}")
+        if merged["effort"] not in STRATA_EFFORTS:
+            raise ValueError(f"{profile_id}.strata.effort must be one of: {', '.join(STRATA_EFFORTS)}")
+        if merged["expert_cache"] != "auto" and not re.fullmatch(r"\d{1,6}", str(merged["expert_cache"])):
+            raise ValueError(f"{profile_id}.strata.expert_cache must be auto or a whole number")
+        for key, low, high in (("kv_resident", 1024, 1_048_576), ("prefill", 256, 65_536), ("vram_reserve_mib", 0, 16_384)):
+            value = merged[key]
+            if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+                raise ValueError(f"{profile_id}.strata.{key} must be a whole number from {low} to {high}")
+
     def _validate_model(self, model: dict, profile_ids: set[str]) -> None:
         for key in ("id", "name", "family", "model_path", "alias", "quant", "context", "profiles"):
             if key not in model:
@@ -2264,6 +2376,13 @@ class ModelRegistry:
             raise ValueError(f"{model['id']}.environment must contain string values")
         if not isinstance(model["profiles"], list) or not model["profiles"]:
             raise ValueError(f"{model['id']} must contain at least one profile")
+        strata = model.get("strata")
+        if strata is not None:
+            self._validate_strata_block(model["id"], strata)
+        if model.get("engine", "llama.cpp") not in ENGINES:
+            raise ValueError(f"{model['id']}.engine must be one of: {', '.join(ENGINES)}")
+        if model.get("engine") == "strata" and strata is None:
+            raise ValueError(f"{model['id']} selects the Strata engine but has no strata block")
 
         for profile in model["profiles"]:
             for key in ("id", "name", "mode", "vision", "reasoning", "sampling"):
@@ -2293,10 +2412,21 @@ class ModelRegistry:
                 performance = normalize_options(profile["performance"])
                 if performance["ubatch_size"] > performance["batch_size"]:
                     raise ValueError(f"{profile_id}.performance ubatch_size cannot exceed batch_size")
+            engine = profile.get("engine", "llama.cpp")
+            if engine not in ENGINES:
+                raise ValueError(f"{profile_id}.engine must be one of: {', '.join(ENGINES)}")
+            if engine == "strata":
+                if strata is None:
+                    raise ValueError(f"{profile_id} uses the Strata engine but {model['id']} has no strata block")
+                self._validate_strata_options(profile_id, profile.get("strata"))
+            elif "strata" in profile:
+                raise ValueError(f"{profile_id}.strata is only for profiles with engine strata")
             if "mtp" in profile:
                 if not isinstance(profile["mtp"], bool):
                     raise ValueError(f"{profile_id}.mtp must be true or false")
-                if profile["mtp"] and not model.get("mtp_supported"):
+                if profile["mtp"] and engine == "strata" and not strata.get("mtp_path"):
+                    raise ValueError(f"{profile_id} enables MTP but {model['id']}.strata has no mtp_path")
+                if profile["mtp"] and engine != "strata" and not model.get("mtp_supported"):
                     raise ValueError(f"{profile_id} enables MTP without model mtp_supported")
             self._validate_extra_args(profile.get("extra_args"), f"{profile_id}.extra_args")
 
@@ -2333,7 +2463,7 @@ class ModelRegistry:
                     "name": model["name"],
                     "profiles": [
                         {"id": profile["id"], "name": profile["name"]}
-                        for profile in model["profiles"]
+                        for profile in engine_profiles(model)
                     ],
                 }
                 for model in self.data["models"]
@@ -2453,7 +2583,11 @@ class ModelRegistry:
                         "customizable": True,
                         "source": model.get("source", "built-in"),
                         "server_build": model.get("server_build", "default"),
-                        "mtp_supported": bool(model.get("mtp_supported", False)),
+                        "engine": profile_engine(profile),
+                        "model_engine": model_engine(model),
+                        "strata_available": bool(model.get("strata")),
+                        "strata": strata_options(profile) if profile_engine(profile) == "strata" else None,
+                        "mtp_supported": profile_mtp_available(model, profile),
                         "mtp": bool(profile.get("mtp", False)),
                         "tray_visible": not model.get("tray_hidden", False),
                     })
@@ -2542,7 +2676,7 @@ class ModelRegistry:
                     found = True
                     if raw_settings["vision"] and not model.get("mmproj_path"):
                         raise ValueError("Image input cannot be enabled without a projector")
-                    if raw_settings.get("mtp") and not model.get("mtp_supported"):
+                    if raw_settings.get("mtp") and not profile_mtp_available(model, profile):
                         raise ValueError("MTP speculative decoding cannot be enabled for a model without an MTP head")
                     saved_profile = copy.deepcopy(profile)
                     if action == "new":
@@ -2650,16 +2784,24 @@ class ModelRegistry:
             return {"id": model_id, "name": model["name"], "group": group}
 
     def update_model_build(self, model_id: str, build_id) -> dict:
-        if not isinstance(build_id, str) or not (build_id == "default" or re.fullmatch(SERVER_BUILD_ID_PATTERN, build_id)):
+        """The card's build menu: a llama.cpp build id (and the llama.cpp engine), or "strata" (the Strata engine;
+        the llama.cpp build is kept for when llama.cpp is chosen again)."""
+        if not isinstance(build_id, str) or not (build_id in ("default", "strata") or re.fullmatch(SERVER_BUILD_ID_PATTERN, build_id)):
             raise ValueError("A valid llama.cpp build id is required")
         with self.lock:
             updated = copy.deepcopy(self.data)
             model = next((item for item in updated["models"] if item["id"] == model_id), None)
             if model is None:
                 raise KeyError("Unknown model")
-            if build_id == "default":
+            if build_id == "strata":
+                if not model.get("strata"):
+                    raise ValueError(f"{model['name']} has no prepared Strata files")
+                model["engine"] = "strata"
+            elif build_id == "default":
+                model.pop("engine", None)
                 model.pop("server_build", None)
             else:
+                model.pop("engine", None)
                 model["server_build"] = build_id
             profile_ids: set[str] = set()
             for item in updated["models"]:
@@ -2778,6 +2920,10 @@ class ModelRegistry:
                 if not mmproj_path:
                     # Image-only profiles make no sense without a projector; keep them only if nothing else is left.
                     source_profiles = [item for item in source_profiles if not item.get("vision")] or source_profiles
+                # Strata profiles need the card's own prepared Strata files, which a new card does not have yet.
+                source_profiles = [item for item in source_profiles if profile_engine(item) != "strata"] or [
+                    {key: value for key, value in item.items() if key not in ("engine", "strata")} for item in source_profiles
+                ]
                 for source_profile in source_profiles:
                     profile = copy.deepcopy(source_profile)
                     profile["id"] = unique_profile_id(source_profile["name"])
@@ -3125,7 +3271,11 @@ class LaunchManager:
         return builds
 
     def known_executables(self) -> list[str]:
-        return [build["executable"] for build in self.server_builds()]
+        executables = [build["executable"] for build in self.server_builds()]
+        _, strata_python = self.strata_paths()
+        if strata_python is not None:
+            executables.append(str(strata_python))
+        return executables
 
     def is_known_executable(self, path: str) -> bool:
         if not path:
@@ -3171,8 +3321,18 @@ class LaunchManager:
             temp_path.unlink(missing_ok=True)
             LOGGER.exception("Unable to persist active model session")
 
+    def _saved_session_engine(self) -> str | None:
+        try:
+            saved = json.loads(ACTIVE_MODEL_PATH.read_text(encoding="utf-8"))
+            return (saved.get("current") or {}).get("engine")
+        except (OSError, ValueError, AttributeError):
+            return None
+
     def _recover_active_session(self) -> None:
-        if self.config.get("llama_mayhem", False):
+        if self._saved_session_engine() == "strata":
+            # Strata servers are only re-attached by the saved identity (exe, start time, port), never adopted.
+            self._recover_managed_session()
+        elif self.config.get("llama_mayhem", False):
             self._recover_mayhem_session()
         else:
             self._recover_managed_session()
@@ -3207,7 +3367,7 @@ class LaunchManager:
             self.process = RecoveredProcess(pid)
             self.current = current
             self._persist_active_session()
-            LOGGER.info("Recovered managed llama-server: profile=%s pid=%s", current.get("id"), pid)
+            LOGGER.info("Recovered managed %s: profile=%s pid=%s", "Strata server" if current.get("engine") == "strata" else "llama-server", current.get("id"), pid)
             self._notify_active_change((current.get("resolved_options") or {}).get("context"))
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             LOGGER.warning("Discarding stale or unverifiable active-model state")
@@ -3461,9 +3621,124 @@ class LaunchManager:
             result.pop("started_epoch", None)
             return result
 
+    def strata_paths(self) -> tuple[Path | None, Path | None]:
+        """(control folder, its bundled python.exe) of the Strata install, or (None, None) when not configured."""
+        raw = (self.config.get("strata") or {}).get("control_dir")
+        if not raw:
+            return None, None
+        control = Path(raw)
+        return control, control / "python" / "python.exe"
+
+    def _build_strata_command(self, model: dict, profile: dict, options: dict) -> tuple[list[str], dict, dict]:
+        """The Strata server command and its run config (written to disk by launch()). Mirrors the run config
+        `strata launch` writes for a Qwen 4 GGUF build: --native/--native-dense-gguf = trunk view, --ple-gguf = n-gram
+        table, the pack and the MTP drafter runtime; sampling and thinking become the server's request defaults."""
+        strata = model["strata"]
+        tuning = strata_options(profile)
+        control, python_exe = self.strata_paths()
+        if python_exe is None:
+            raise FileNotFoundError("Strata is not configured: set strata.control_dir in config.json to Strata's control folder")
+        if not python_exe.is_file():
+            raise FileNotFoundError(f"Strata is not installed where config.json says: {python_exe}")
+        vision = options.get("vision", profile["vision"])
+        mtp = options.get("mtp", profile.get("mtp", False))
+        if mtp and not strata.get("mtp_path"):
+            raise ValueError(f"{model['name']} has no Strata MTP drafter; MTP cannot be enabled")
+        context = options.get("context", profile.get("context", model["context"]))
+        sampling = dict(profile["sampling"])
+        for key in SAMPLING_KEYS:
+            if key in options:
+                sampling[key] = options[key]
+        generation = generation_defaults(profile)
+        for key in GENERATION_KEYS:
+            if key in options:
+                generation[key] = options[key]
+        trunk = strata["trunk_path"]
+        for label, path in (("Strata trunk view", trunk), ("N-gram / PLE shard", model.get("ple_path") or "")):
+            if path and not Path(path).is_file():
+                raise FileNotFoundError(f"{label} not found: {path}")
+        if vision and not Path(model.get("mmproj_path", "")).is_file():
+            raise FileNotFoundError(f"Projector not found: {model.get('mmproj_path')}")
+
+        args = ["--pack", strata["pack_path"], "--native", trunk, "--native-dense-gguf", trunk]
+        if model.get("ple_path"):
+            args += ["--ple-gguf", model["ple_path"]]
+        if strata.get("expert_profile"):
+            args += ["--expert-profile", strata["expert_profile"]]
+        args += [
+            "--expert-cache", str(tuning["expert_cache"]),
+            "--prefill", str(tuning["prefill"]),
+            "--kv", tuning["kv"],
+            "--max-context", str(context),
+            "--kv-resident", str(min(int(tuning["kv_resident"]), int(context))),
+            "--vram-reserve-mib", str(tuning["vram_reserve_mib"]),
+        ]
+        if vision:
+            args.append("--vision")
+        thinking_on = generation["reasoning"] != "off"
+        run_config = {
+            "exe": STRATA_ENGINE_REFERENCE,
+            "args": args,
+            "cwd": str(control),
+            "tokenizer": str(Path(strata["pack_path"]) / "tokenizer"),
+            "model_name": strata.get("model_name") or model["id"],
+            "aliases": [model["alias"]],
+            "arch": STRATA_ARCH,
+            "gpu": 0,
+            "thinking": "on" if thinking_on else "off",
+            "effort": tuning["effort"] if thinking_on else "off",
+            # Strata's request defaults (serve/server_parts/http_api.py sampling_defaults_from_config). Values it
+            # would refuse are left out (top_k 0 = off, top_k > 64, top_p 0, negative presence), so its own default applies.
+            "sampling": {
+                "temperature": sampling["temperature"],
+                "min_p": sampling["min_p"],
+                **({"top_p": sampling["top_p"]} if 0 < sampling["top_p"] <= 1 else {}),
+                **({"top_k": int(sampling["top_k"])} if 1 <= int(sampling["top_k"]) <= 64 else {}),
+                **({"presence_penalty": sampling["presence_penalty"]} if sampling["presence_penalty"] >= 0 else {}),
+                **({"repetition_penalty": sampling["repeat_penalty"]} if sampling["repeat_penalty"] > 0 else {}),
+            },
+        }
+        if generation["reasoning_budget"] > 0:
+            run_config["reasoning_budget_tokens"] = generation["reasoning_budget"]
+        if mtp:
+            run_config.update(qwen4_mtp=strata["mtp_path"], qwen4_mtp_mode="on", qwen4_mtp_spec=int(strata.get("mtp_spec", STRATA_DEFAULT_MTP_SPEC)))
+        if vision:
+            run_config["vision"] = {"mmproj": model["mmproj_path"], "model": trunk, "gpu": False, "max_tokens": 300, "threads": 6}
+            vision_exe = self._strata_vision_exe()
+            if vision_exe:
+                run_config["vision"]["exe"] = vision_exe
+        server = self.config["server"]
+        command = [
+            str(python_exe), "-m", "serve.server", "--engine", "strata", "--config", "<run config>",
+            "--host", server["host"], "--port", str(server["port"]), "--parallel", "1", "--no-api-key",
+        ]
+        resolved = {
+            "vision": vision, "mtp": mtp, "context": context, **sampling, "generation": generation,
+            "performance": performance_defaults(server), "engine": "strata", "strata": tuning,
+        }
+        return command, resolved, {
+            "model": model,
+            "profile": profile,
+            "custom": options,
+            "server_build": "strata",
+            "executable": str(python_exe),
+            "engine": "strata",
+            "working_directory": str(control),
+            "strata_config": run_config,
+        }
+
+    @staticmethod
+    def _strata_vision_exe() -> str | None:
+        """The newest installed strata-vision.exe of the q4_lite engine shape (the run config names it by path)."""
+        root = Path(os.environ.get("LOCALAPPDATA", "")) / "Strata" / "components" / "shapes" / "q4_lite" / "engine"
+        found = sorted(root.glob("*/strata-vision.exe"), key=lambda item: item.stat().st_mtime, reverse=True) if root.is_dir() else []
+        return str(found[0]) if found else None
+
     def build_command(self, profile_id: str, custom_options=None) -> tuple[list[str], dict, dict]:
         model, profile = self.registry.resolve(profile_id)
         options = normalize_options(custom_options)
+        if profile_engine(profile) == "strata":
+            return self._build_strata_command(model, profile, options)
         vision = options.get("vision", profile["vision"])
         mtp = options.get("mtp", profile.get("mtp", False))
         if mtp and not model.get("mtp_supported"):
@@ -3570,6 +3845,14 @@ class LaunchManager:
             server_port = int(self.config["server"]["port"])
             if is_port_listening(server_port):
                 raise RuntimeError(f"Port {server_port} is already in use")
+            _, strata_python = self.strata_paths()
+            outside_port = int((self.config.get("strata") or {}).get("outside_port", STRATA_DEFAULT_OUTSIDE_PORT))
+            if strata_python is not None and is_port_listening(outside_port):
+                if any(same_executable(pid, str(strata_python)) for pid in listener_pids(outside_port)):
+                    raise RuntimeError(
+                        f"Strata is already serving a model on port {outside_port}, started outside Launchpad "
+                        "(Strata's own launcher or app). Stop it first: both need most of the VRAM."
+                    )
 
             command, resolved, details = self.build_command(profile_id, custom_options)
             model = details["model"]
@@ -3580,21 +3863,39 @@ class LaunchManager:
             environment = os.environ.copy()
             environment.update(self.config.get("environment", {}))
             environment.update(model.get("environment", {}))
-            working_directory = str(Path(details["executable"]).parent)
+            engine = details.get("engine", "llama.cpp")
+            working_directory = details.get("working_directory") or str(Path(details["executable"]).parent)
+            engine_detail = f"llama.cpp build: {details['server_build']}\n"
+            if engine == "strata":
+                run_config = dict(details["strata_config"])
+                run_config["log"] = str(log_path)        # the engine appends its own output to the same log
+                config_dir = LOG_DIR / "strata-runs"
+                config_dir.mkdir(parents=True, exist_ok=True)
+                config_path = config_dir / f"{profile_id}-{timestamp}.json"
+                config_path.write_text(json.dumps(run_config, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+                command = [str(config_path) if item == "<run config>" else item for item in command]
+                environment["PYTHONNOUSERSITE"] = "1"
+                engine_detail = (
+                    "Engine: Strata\n"
+                    f"Run config: {config_path}\n"
+                    f"Engine arguments: {subprocess.list2cmdline(run_config['args'])}\n"
+                    f"MTP drafter: {run_config.get('qwen4_mtp') or 'off'}\n"
+                )
             display_command = subprocess.list2cmdline(command)
             argument_lines = "\n".join(
                 f"  [{index:02d}] {subprocess.list2cmdline([argument])}"
                 for index, argument in enumerate(command[1:], start=1)
             )
+            server_label = "Strata server" if engine == "strata" else "llama-server"
             launch_header = (
                 "=== Launchpad launch details ===\n"
                 f"Profile: {model['name']} - {profile['name']}\n"
-                f"llama.cpp build: {details['server_build']}\n"
+                f"{engine_detail}"
                 f"Working directory: {working_directory}\n"
                 f"Command: {display_command}\n"
-                "Arguments passed to llama-server:\n"
+                f"Arguments passed to {server_label}:\n"
                 f"{argument_lines}\n"
-                "=== llama-server output ===\n"
+                f"=== {server_label} output ===\n"
             )
             self.log_handle.write(launch_header.encode("utf-8", errors="replace"))
             creation_flags = 0
@@ -3634,6 +3935,7 @@ class LaunchManager:
                 "log_file": str(log_path),
                 "custom_options": details["custom"],
                 "resolved_options": resolved,
+                "engine": engine,
                 "owned": True,
                 "recovered": False,
             }
@@ -4143,7 +4445,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if self.server.manager.status()["status"] == "running":
                     raise RuntimeError("Stop the running model before changing a llama.cpp build")
                 build_id = body.get("server_build")
-                if build_id != "default" and build_id not in self.server.config.get("_server_builds", {}):
+                if build_id not in ("default", "strata") and build_id not in self.server.config.get("_server_builds", {}):
                     raise ValueError(f"Unknown llama.cpp build: {build_id}")
                 item = self.server.registry.update_model_build(body.get("id"), build_id)
                 self._json(HTTPStatus.OK, {"model": item, "catalog": self.server.registry.catalog()})
@@ -4929,7 +5231,7 @@ def resolve_tray_launch_options(model: dict, profile: dict, tray_options: dict |
         custom["cache_type_k"] = "q8_0"
         custom["cache_type_v"] = "f16"
     mtp_override = opts.get("mtp")
-    if mtp_override is not None and model.get("mtp_supported"):
+    if mtp_override is not None and profile_mtp_available(model, profile):
         custom["mtp"] = bool(mtp_override)
     return custom
 
@@ -5051,8 +5353,8 @@ def build_tray_handlers(
 
     open_opencode = None
     opencode_settings = config.get("_opencode") or {}
-    opencode_app = opencode_settings.get("app")
-    if opencode_app and Path(opencode_app).is_file():
+    configured_app = opencode_settings.get("app")
+    if configured_app and resolve_opencode_app(configured_app):
         launcher = open_path or getattr(os, "startfile", None)
 
         def open_opencode() -> None:
@@ -5060,6 +5362,9 @@ def build_tray_handlers(
             try:
                 if launcher is None:
                     raise RuntimeError("Launching apps directly is only supported on Windows")
+                opencode_app = resolve_opencode_app(configured_app)  # looked up on every click: updates rename the exe
+                if not opencode_app:
+                    raise FileNotFoundError(f"OpenCode not found in {Path(configured_app).parent}")
                 launcher(opencode_app)  # noqa: S606 - user-configured local app
             except Exception as error:
                 LOGGER.exception("Unable to open OpenCode")

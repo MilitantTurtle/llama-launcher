@@ -18,6 +18,10 @@
     "config_path": "",
     "app": ""
   },
+  "strata": {
+    "control_dir": "",
+    "outside_port": 8091
+  },
   "server": {
     "executable": "C:\\path\\to\\llama-server.exe",
     "builds": {},
