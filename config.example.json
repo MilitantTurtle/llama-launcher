@@ -22,6 +22,11 @@
     "control_dir": "",
     "outside_port": 8091
   },
+  "goose": {
+    "sync": false,
+    "config_dir": "",
+    "app": ""
+  },
   "server": {
     "executable": "C:\\path\\to\\llama-server.exe",
     "builds": {},

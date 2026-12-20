@@ -73,7 +73,7 @@ h1 span { color: var(--violet); }
 .subtitle { color: var(--muted); margin: 0; font-size: 1.02rem; }
 .hero-actions { position: relative; flex: 0 1 980px; width: min(980px, 70vw); min-width: 780px; display: grid; gap: 10px; }
 .hero-button-row { display: grid; grid-template-columns: minmax(150px, .9fr) minmax(180px, 1.05fr) minmax(180px, 1.05fr) minmax(140px, .8fr) 48px; align-items: stretch; gap: 10px; }
-.hero-button-row > .connection-card, .hero-button-row > .service-launcher, .hero-button-row > .vane-card { width: 100%; min-width: 0; }
+.hero-button-row > .connection-card, .hero-button-row > .service-launcher, .hero-button-row > .vane-card, .hero-button-row > .app-launch-card { width: 100%; min-width: 0; }
 .hero-button-row .service-card { width: 100%; min-width: 0; }
 .hero-button-row .settings-cog { width: 100%; height: auto; min-height: 100%; }
 .hero { transition: margin-bottom .18s ease; }
@@ -95,6 +95,15 @@ h1 span { color: var(--violet); }
 
 .connection-card small { display: block; color: var(--muted); font-size: 0.62rem; letter-spacing: 0.13em; }
 .connection-card strong { display: block; margin-top: 3px; font-size: 0.88rem; }
+.app-launch-card { width: 100%; font: inherit; color: inherit; text-align: left; cursor: pointer; transition: border-color .15s ease, transform .15s ease; }
+.app-launch-card:hover:not(:disabled) { border-color: var(--green); transform: translateY(-1px); }
+.app-launch-card:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.app-launch-card:disabled { cursor: progress; opacity: .7; }
+.app-launch-icon { flex: 0 0 auto; color: var(--green); font-size: 1.05rem; line-height: 1; }
+@media (min-width: 901px) {
+  .hero-button-row.app-cards-1 { grid-template-columns: minmax(140px, .9fr) minmax(160px, 1fr) minmax(160px, 1fr) minmax(130px, .8fr) minmax(120px, .75fr) 48px; }
+  .hero-button-row.app-cards-2 { grid-template-columns: repeat(6, minmax(0, 1fr)) 48px; }
+}
 .connection-dot { width: 10px; height: 10px; border-radius: 50%; background: #596070; box-shadow: 0 0 0 5px rgba(89, 96, 112, 0.12); }
 .connection-dot.online { background: var(--green); box-shadow: 0 0 0 5px rgba(110, 231, 183, 0.12), 0 0 20px rgba(110, 231, 183, 0.48); }
 .resource-overview { display: grid; gap: 9px; padding: 14px 17px 15px; border: 1px solid var(--line); border-radius: 15px; background: linear-gradient(125deg, rgba(20,24,34,.96), rgba(12,15,22,.9)); box-shadow: var(--shadow); backdrop-filter: blur(18px); }

@@ -2099,12 +2099,35 @@ function toggleLogPanel() {
   toggle.setAttribute("aria-label", collapsed ? "Show recent output" : "Hide recent output");
 }
 
+async function openDesktopApp(button) {
+  const label = button.querySelector("strong");
+  const appName = button.dataset.appName || "The app";
+  button.disabled = true;
+  label.textContent = "Opening…";
+  try {
+    await request(`/api/apps/${button.dataset.app}/open`, { method: "POST", body: "{}" });
+    toast(`${appName} is opening on the PC`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setTimeout(() => {
+      button.disabled = false;
+      label.textContent = "Open on PC";
+    }, 1500);
+  }
+}
+
 async function initialize() {
   try {
     const session = await request("/api/session");
     state.token = session.token;
     state.modelPort = session.model_port;
     state.servicesEnabled = session.openwebui_enabled;
+    el("goose-open").classList.toggle("hidden", !session.goose_available);
+    el("opencode-open").classList.toggle("hidden", !session.opencode_available);
+    const appCards = Number(Boolean(session.goose_available)) + Number(Boolean(session.opencode_available));
+    document.querySelector(".hero-button-row")?.classList.toggle("app-cards-1", appCards === 1);
+    document.querySelector(".hero-button-row")?.classList.toggle("app-cards-2", appCards === 2);
     el("service-launcher").classList.toggle("hidden", !state.servicesEnabled);
     el("librechat-launcher").classList.toggle("hidden", !state.servicesEnabled);
     el("openwebui-link").href = session.openwebui_url;
@@ -2158,6 +2181,9 @@ el("services-summary").addEventListener("click", () => toggleServiceLauncher("se
 el("librechat-summary").addEventListener("click", () => toggleServiceLauncher("librechat-launcher", "librechat-summary"));
 document.querySelectorAll(".service-action").forEach((button) => {
   button.addEventListener("click", () => controlExternalService(button));
+});
+document.querySelectorAll(".app-launch-card").forEach((button) => {
+  button.addEventListener("click", () => openDesktopApp(button));
 });
 el("restart-button").addEventListener("click", restartModel);
 el("stop-button").addEventListener("click", stopModel);

@@ -662,6 +662,175 @@ def sync_opencode_config(
     return True
 
 
+def open_opencode_app(opencode: dict | None, open_path=None) -> str:
+    """Start OpenCode desktop on this PC (tray menu and the launcher page's OpenCode card)."""
+    launcher = open_path or getattr(os, "startfile", None)
+    if launcher is None:
+        raise RuntimeError("Launching apps directly is only supported on Windows")
+    configured_app = (opencode or {}).get("app") or ""
+    opencode_app = resolve_opencode_app(configured_app) if configured_app else None  # looked up on every click: updates rename the exe
+    if not opencode_app:
+        raise FileNotFoundError(
+            f"OpenCode not found in {Path(configured_app).parent}" if configured_app else "OpenCode not found: opencode.app is not set"
+        )
+    launcher(opencode_app)  # noqa: S606 - user-configured local app
+    return opencode_app
+
+
+def resolve_goose_app(goose: dict | None) -> str | None:
+    """Goose desktop's exe from config.json `goose.app`, if it is installed there."""
+    app_path = (goose or {}).get("app") or ""
+    return app_path if app_path and Path(app_path).is_file() else None
+
+
+def open_goose_app(goose: dict | None, open_path=None) -> str:
+    """Start Goose desktop on this PC (tray menu and the launcher page's Goose card)."""
+    launcher = open_path or getattr(os, "startfile", None)
+    if launcher is None:
+        raise RuntimeError("Launching apps directly is only supported on Windows")
+    app_path = resolve_goose_app(goose)  # looked up on every click, like OpenCode
+    if not app_path:
+        raise FileNotFoundError(f"Goose not found: {(goose or {}).get('app') or 'goose.app is not set'}")
+    launcher(app_path)  # noqa: S606 - user-configured local app
+    return app_path
+
+
+GOOSE_PROVIDER_ID = "custom_launchpad"
+GOOSE_IDLE_CONTEXT = 65536
+_GOOSE_YAML_KEY = re.compile(r"^(GOOSE_[A-Z_]+)[ \t]*:[ \t]*(.*?)[ \t]*$")
+
+
+def load_goose_settings(raw) -> dict | None:
+    """Optional Goose integration: keeps a Launchpad provider and the live context limit in Goose's config,
+    and/or opens Goose desktop from the tray and the launcher page. Off unless config.json sets it."""
+    if raw in (None, {}):
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("goose config must be a JSON object")
+    config_dir = normalize_optional_path(raw.get("config_dir", ""), "Goose config folder")
+    app_path = normalize_optional_path(raw.get("app", ""), "Goose desktop app")
+    sync_flag = bool(raw.get("sync", False))
+    if config_dir and not Path(config_dir).is_absolute():
+        raise ValueError("goose.config_dir must be an absolute path")
+    if app_path and not Path(app_path).is_absolute():
+        raise ValueError("goose.app must be an absolute path")
+    if sync_flag and not config_dir:
+        raise ValueError("goose.config_dir is required when Goose sync is enabled")
+    if not sync_flag and not app_path:
+        return None
+    return {"config_dir": config_dir, "app": app_path, "sync": sync_flag}
+
+
+def _write_text_atomic(path: Path, text: str, newline: str = "\n") -> None:
+    temp_path = path.with_name(path.name + ".launchpad.tmp")
+    with temp_path.open("w", encoding="utf-8", newline=newline) as handle:
+        handle.write(text)
+    os.replace(temp_path, path)
+
+
+def _goose_yaml_scalar(value: str) -> str:
+    value = value.split(" #", 1)[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
+def _set_goose_context_limit(config_yaml: Path, context: int | None) -> bool:
+    """Set (or, with None, remove) top-level GOOSE_CONTEXT_LIMIT, only while Goose uses Launchpad's provider.
+
+    Goose re-reads config.yaml on every context-limit lookup, so this takes effect without a Goose restart.
+    Only top-level `GOOSE_*: value` lines are touched; everything else Goose wrote is kept byte for byte.
+    """
+    if not config_yaml.is_file():
+        return False
+    with config_yaml.open("r", encoding="utf-8", newline="") as handle:
+        original = handle.read()
+    newline = "\r\n" if "\r\n" in original else "\n"
+    lines = original.splitlines(keepends=True)
+    provider = None
+    limit_index = None
+    for index, line in enumerate(lines):
+        match = _GOOSE_YAML_KEY.match(line.rstrip("\r\n"))
+        if not match:
+            continue
+        if match.group(1) == "GOOSE_PROVIDER":
+            provider = _goose_yaml_scalar(match.group(2))
+        elif match.group(1) == "GOOSE_CONTEXT_LIMIT":
+            limit_index = index
+    if provider != GOOSE_PROVIDER_ID:
+        return False
+    if context is None:
+        if limit_index is None:
+            return False
+        del lines[limit_index]
+    else:
+        new_line = f"GOOSE_CONTEXT_LIMIT: {int(context)}{newline}"
+        if limit_index is None:
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                lines[-1] += newline
+            lines.insert(0, new_line)
+        elif lines[limit_index].rstrip("\r\n") == new_line.rstrip("\r\n"):
+            return False
+        else:
+            lines[limit_index] = new_line
+    _write_text_atomic(config_yaml, "".join(lines), newline="")
+    return True
+
+
+def sync_goose_config(
+    goose: dict | None,
+    server_port: int,
+    *,
+    active_context: int | None = None,
+) -> bool:
+    """Write Goose's `custom_launchpad` provider and keep GOOSE_CONTEXT_LIMIT on the running profile's context."""
+    if not goose or not goose.get("sync"):
+        return False
+    config_dir = Path(goose["config_dir"])
+    if not config_dir.is_dir():
+        LOGGER.warning("Goose config folder not found, skipping sync: %s", config_dir)
+        return False
+    context = int(active_context) if active_context else None
+    changed = False
+    providers_dir = config_dir / "custom_providers"
+    providers_dir.mkdir(exist_ok=True)
+    provider_path = providers_dir / f"{GOOSE_PROVIDER_ID}.json"
+    existing = None
+    if provider_path.is_file():
+        try:
+            existing = json.loads(provider_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing = None
+    provider_context = context
+    if provider_context is None:
+        try:
+            provider_context = int(existing["models"][0]["context_limit"])
+        except (TypeError, KeyError, IndexError, ValueError):
+            provider_context = GOOSE_IDLE_CONTEXT
+    provider = {
+        "name": GOOSE_PROVIDER_ID,
+        "engine": "openai",
+        "display_name": "Local Model Launchpad",
+        "description": f"Whatever model Local Model Launchpad is running on port {server_port} (llama.cpp or Strata)",
+        "api_key_env": "",
+        "base_url": f"http://127.0.0.1:{server_port}/v1/chat/completions",
+        "models": [{"name": "current", "context_limit": provider_context}],
+        "headers": None,
+        "timeout_seconds": 3600,
+        "supports_streaming": True,
+        "requires_auth": False,
+        "dynamic_models": False,
+    }
+    if existing != provider:
+        _write_text_atomic(provider_path, json.dumps(provider, indent=2) + "\n")
+        changed = True
+    if context is not None and _set_goose_context_limit(config_dir / "config.yaml", context):
+        changed = True
+    if changed:
+        LOGGER.info("Synced Goose provider '%s' (context %s): %s", GOOSE_PROVIDER_ID, provider_context, config_dir)
+    return changed
+
+
 def load_user_settings(default_executable: str, default_opencode: dict | None = None) -> dict:
     default_opencode = default_opencode or {}
     if SETTINGS_PATH.is_file():
@@ -1930,6 +2099,7 @@ def load_config() -> dict:
     config["opencode_config_path"] = user_settings["opencode_config_path"]
     config["opencode_app_path"] = user_settings["opencode_app_path"]
     config["_opencode"] = load_opencode_settings(raw_opencode, user_settings)
+    config["_goose"] = load_goose_settings(config.get("goose"))
     config["_networks"] = [ipaddress.ip_network(value, strict=False) for value in config["allowed_networks"]]
     config["_models_path"] = (APP_DIR / config["models_file"]).resolve()
     return config
@@ -4168,6 +4338,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "librechat_url": self.server.config["librechat_url"],
                 "vane_enabled": self.server.config["vane_enabled"],
                 "vane_url": self.server.config["vane_url"],
+                "goose_available": bool(resolve_goose_app(self.server.config.get("_goose"))),
+                "opencode_available": bool(
+                    (self.server.config.get("_opencode") or {}).get("app")
+                    and resolve_opencode_app(self.server.config["_opencode"]["app"])
+                ),
                 "performance_defaults": performance_defaults(self.server.config["server"]),
                 "server_builds": [
                     {key: build[key] for key in ("id", "label", "note", "available")}
@@ -4313,6 +4488,16 @@ class RequestHandler(BaseHTTPRequestHandler):
                 with self.server.service_lock:
                     item = control_service(self.server.config, service_match.group(1), service_match.group(2))
                 self._json(HTTPStatus.ACCEPTED, item)
+                return
+            app_match = re.fullmatch(r"/api/apps/(goose|opencode)/open", route)
+            if app_match:
+                app_id = app_match.group(1)
+                LOGGER.info("Opening %s from the launcher page (%s)", "Goose" if app_id == "goose" else "OpenCode", self.client_address[0])
+                if app_id == "goose":
+                    open_goose_app(self.server.config.get("_goose"))
+                else:
+                    open_opencode_app(self.server.config.get("_opencode"))
+                self._json(HTTPStatus.ACCEPTED, {"ok": True, "app": app_id})
                 return
             if route == "/api/settings":
                 openwebui_enabled = body.get("openwebui_enabled")
@@ -4571,6 +4756,7 @@ class WindowsTrayIcon:
     CMD_COPY_API_URL = 1007
     CMD_COPY_ALIAS = 1008
     CMD_APPLY_OPTIONS = 1009
+    CMD_GOOSE = 1010
     CMD_LAUNCH_BASE = 2000
     CMD_SERVICE_BASE = 3000
     CMD_OPTION_BASE = 4000
@@ -4588,6 +4774,7 @@ class WindowsTrayIcon:
         on_service_action=None,
         on_open_opencode=None,
         on_apply_options=None,
+        on_open_goose=None,
     ) -> None:
         self.url = url
         self.icon_path = icon_path
@@ -4600,6 +4787,7 @@ class WindowsTrayIcon:
         self.on_service_action = on_service_action
         self.on_open_opencode = on_open_opencode
         self.on_apply_options = on_apply_options
+        self.on_open_goose = on_open_goose
         self._launch_commands: dict[int, str] = {}
         self._service_commands: dict[int, tuple] = {}
         self._option_commands: dict[int, tuple] = {}
@@ -4830,6 +5018,9 @@ class WindowsTrayIcon:
         if command == self.CMD_OPENCODE and self.on_open_opencode is not None:
             threading.Thread(target=self.on_open_opencode, name="launchpad-opencode", daemon=True).start()
             return True
+        if command == self.CMD_GOOSE and self.on_open_goose is not None:
+            threading.Thread(target=self.on_open_goose, name="launchpad-goose", daemon=True).start()
+            return True
         if command in self._launch_commands and self.on_launch is not None:
             profile_id = self._launch_commands[command]
             threading.Thread(
@@ -4992,9 +5183,12 @@ class WindowsTrayIcon:
                 user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
                 user32.AppendMenuW(menu, self.MF_POPUP, services_menu, "Connected services")
 
-            if self.on_open_opencode is not None:
+            if self.on_open_opencode is not None or self.on_open_goose is not None:
                 user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+            if self.on_open_opencode is not None:
                 user32.AppendMenuW(menu, self.MF_STRING, self.CMD_OPENCODE, "Open OpenCode")
+            if self.on_open_goose is not None:
+                user32.AppendMenuW(menu, self.MF_STRING, self.CMD_GOOSE, "Open Goose")
             user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, self.MF_STRING, self.CMD_QUIT, "Quit")
             point = wintypes.POINT()
@@ -5352,23 +5546,27 @@ def build_tray_handlers(
             emit(f"{service_id} {action} failed", _format_tray_error(error), error=True)
 
     open_opencode = None
-    opencode_settings = config.get("_opencode") or {}
-    configured_app = opencode_settings.get("app")
+    configured_app = (config.get("_opencode") or {}).get("app")
     if configured_app and resolve_opencode_app(configured_app):
-        launcher = open_path or getattr(os, "startfile", None)
 
         def open_opencode() -> None:
             LOGGER.info("Opening OpenCode from Windows tray")
             try:
-                if launcher is None:
-                    raise RuntimeError("Launching apps directly is only supported on Windows")
-                opencode_app = resolve_opencode_app(configured_app)  # looked up on every click: updates rename the exe
-                if not opencode_app:
-                    raise FileNotFoundError(f"OpenCode not found in {Path(configured_app).parent}")
-                launcher(opencode_app)  # noqa: S606 - user-configured local app
+                open_opencode_app(config.get("_opencode"), open_path)
             except Exception as error:
                 LOGGER.exception("Unable to open OpenCode")
                 emit("OpenCode failed", _format_tray_error(error), error=True)
+
+    open_goose = None
+    if resolve_goose_app(config.get("_goose")):
+
+        def open_goose() -> None:
+            LOGGER.info("Opening Goose from Windows tray")
+            try:
+                open_goose_app(config.get("_goose"), open_path)
+            except Exception as error:
+                LOGGER.exception("Unable to open Goose")
+                emit("Goose failed", _format_tray_error(error), error=True)
 
     return {
         "stop": stop_from_tray,
@@ -5378,6 +5576,7 @@ def build_tray_handlers(
         "copy": copy_from_tray,
         "service": service_action_from_tray,
         "open_opencode": open_opencode,
+        "open_goose": open_goose,
     }
 
 
@@ -5415,6 +5614,10 @@ def run() -> None:
             int(config["server"]["port"]),
             active_context=active_context,
         )
+        try:
+            sync_goose_config(config.get("_goose"), int(config["server"]["port"]), active_context=active_context)
+        except Exception:
+            LOGGER.exception("Goose sync failed")
 
     manager = LaunchManager(config, registry, on_active_change=sync_opencode_for_context)
 
@@ -5480,6 +5683,7 @@ def run() -> None:
             on_service_action=tray_handlers["service"],
             on_open_opencode=tray_handlers["open_opencode"],
             on_apply_options=tray_handlers["apply_options"],
+            on_open_goose=tray_handlers["open_goose"],
         )
         tray.start()
     PID_PATH.write_text(str(os.getpid()), encoding="ascii")

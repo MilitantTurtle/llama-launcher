@@ -323,14 +323,16 @@ def save_setup(
         opencode_config_path=opencode_config_path,
         opencode_app_path=opencode_app_path,
     )
-    # Settings the wizard does not ask about (the optional Strata engine) survive running it again.
+    # Settings the wizard does not ask about (the optional Strata engine and Goose) survive running it again.
     if CONFIG_PATH.is_file():
         try:
             previous = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             previous = None
-        if isinstance(previous, dict) and isinstance(previous.get("strata"), dict):
-            config["strata"] = previous["strata"]
+        if isinstance(previous, dict):
+            for key in ("strata", "goose"):
+                if isinstance(previous.get(key), dict):
+                    config[key] = previous[key]
     write_json_atomic(CONFIG_PATH, config)
     if not MODELS_PATH.exists():
         write_json_atomic(MODELS_PATH, {"version": 1, "models": []})

@@ -81,10 +81,12 @@ Right-clicking the Launchpad tray icon provides:
 - Each model card has an **In tray / No tray** switch that controls whether the model appears in the **Launch model** submenu (`tray_hidden` in `models.json`)
 - Active API helpers: **Open API endpoint** (`/v1/models`), **Copy API URL** (`/v1`), and **Copy model alias**
 - **Connected services** submenu with fast parallel status checks plus Open / Start / Stop / Restart (preserving Launchpad's managed-service ownership and Llama Mayhem rules)
-- Optional **Open OpenCode** shortcut when an OpenCode executable is configured
+- Optional **Open OpenCode** and **Open Goose** shortcuts when their executables are configured (the launcher page shows matching **OpenCode** / **Goose** cards that open the app on the Launchpad PC)
 - Windows taskbar balloon notifications showing loaded profile readiness (port, context window, KV cache, and MTP state) and surfacing tray launch, stop, restart, service, or clipboard errors instead of only writing to the log
 
 In **Launcher Settings**, you can enable **OpenCode Sync** (`opencode_sync`) to keep OpenCode's `launchpad` provider and active `launchpad/current` context window synced as models are added or launched, updating `provider.launchpad` cleanly even in commented `.jsonc` files with trailing commas.
+
+**Goose desktop (optional):** set `goose` in `config.json` (`app`: path to `Goose.exe`; `config_dir`: Goose's config folder, usually `%APPDATA%\Block\goose\config`; `sync`: `true`). With sync on, Launchpad writes a keyless `custom_launchpad` provider (model `current`, on the model port) to `custom_providers\custom_launchpad.json` and, while Goose's `GOOSE_PROVIDER` is `custom_launchpad`, keeps `GOOSE_CONTEXT_LIMIT` in `config.yaml` on the running profile's context. Goose re-reads that value on every lookup, so it follows profile switches without a Goose restart; no other line of `config.yaml` is changed. Pick the provider in Goose once (or set `GOOSE_PROVIDER: custom_launchpad` and `GOOSE_MODEL: current`).
 
 ## LAN access and security
 
