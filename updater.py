@@ -50,6 +50,7 @@ PRESERVED_NAMES = frozenset({
     "managed-services.json",
     "active-model.json",
     "web-launcher.pid",
+    "data",
     "logs",
     "registry-backups",
     "settings-backups",

@@ -22,7 +22,7 @@ from ctypes import wintypes as wt
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENV = os.path.join(HERE, ".launchpad")
+ENV = os.environ.get("LAUNCHPAD_OWNEXE_ENV") or os.path.join(HERE, ".launchpad")
 NAME = "Local Model Launchpad.exe"
 RT_ICON, RT_GROUP_ICON, RT_VERSION = 3, 14, 16
 

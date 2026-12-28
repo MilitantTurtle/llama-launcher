@@ -41,14 +41,27 @@ import wizard as setup_wizard
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-CONFIG_PATH = APP_DIR / "config.json"
-SETTINGS_PATH = APP_DIR / "settings.json"
+
+
+def _resolve_data_dir() -> Path:
+    override = os.environ.get("LAUNCHPAD_DATA_DIR", "").strip()
+    if override:
+        return Path(override).resolve()
+    candidate = APP_DIR / "data"
+    if (candidate / "config.json").is_file() or (candidate / "settings.json").is_file():
+        return candidate
+    return APP_DIR
+
+
+DATA_DIR = _resolve_data_dir()
+CONFIG_PATH = DATA_DIR / "config.json"
+SETTINGS_PATH = DATA_DIR / "settings.json"
 PRESET_LIBRARY_PATH = APP_DIR / "preset-library.json"
-SETTINGS_BACKUP_DIR = APP_DIR / "settings-backups"
-LOG_DIR = Path(os.environ.get("QWEN_LAUNCHER_LOG_DIR", str(APP_DIR / "logs"))).resolve()
-PID_PATH = Path(os.environ.get("QWEN_LAUNCHER_PID_PATH", str(APP_DIR / "web-launcher.pid"))).resolve()
-ACTIVE_MODEL_PATH = Path(os.environ.get("QWEN_LAUNCHER_ACTIVE_MODEL_PATH", str(APP_DIR / "active-model.json"))).resolve()
-MANAGED_SERVICES_PATH = Path(os.environ.get("QWEN_LAUNCHER_MANAGED_SERVICES_PATH", str(APP_DIR / "managed-services.json"))).resolve()
+SETTINGS_BACKUP_DIR = DATA_DIR / "settings-backups"
+LOG_DIR = Path(os.environ.get("QWEN_LAUNCHER_LOG_DIR", str(DATA_DIR / "logs"))).resolve()
+PID_PATH = Path(os.environ.get("QWEN_LAUNCHER_PID_PATH", str(DATA_DIR / "web-launcher.pid"))).resolve()
+ACTIVE_MODEL_PATH = Path(os.environ.get("QWEN_LAUNCHER_ACTIVE_MODEL_PATH", str(DATA_DIR / "active-model.json"))).resolve()
+MANAGED_SERVICES_PATH = Path(os.environ.get("QWEN_LAUNCHER_MANAGED_SERVICES_PATH", str(DATA_DIR / "managed-services.json"))).resolve()
 DEFAULT_OPENWEBUI_ROOT = Path(os.environ.get("OPENWEBUI_ROOT", str(APP_DIR.parent / "OpenWebUI"))).resolve()
 DEFAULT_LIBRECHAT_ROOT = Path(os.environ.get("LIBRECHAT_ROOT", str(APP_DIR.parent / "LibreChat"))).resolve()
 POWERSHELL_EXE = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
@@ -960,6 +973,88 @@ def persist_user_settings(settings: dict) -> None:
     os.replace(temp_path, SETTINGS_PATH)
 
 
+BUILTIN_SERVICE_IDS = frozenset({"openwebui", "openterminal", "librechat", "vane"})
+CUSTOM_SERVICE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,47}$"
+
+
+def normalize_custom_service_url(raw_value, label: str) -> str:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise ValueError(f"{label} URL is required")
+    value = raw_value.strip()
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"{label} must be an http:// or https:// URL without credentials")
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        raise ValueError(f"{label} port must be from 1 to 65535")
+    return value
+
+
+def load_custom_services(raw_services) -> dict[str, dict]:
+    if raw_services is None:
+        return {}
+    if not isinstance(raw_services, list):
+        raise ValueError("custom_services must be a list of service objects")
+    parsed: dict[str, dict] = {}
+    for index, raw in enumerate(raw_services):
+        if not isinstance(raw, dict):
+            raise ValueError(f"custom_services[{index}] must be an object")
+        service_id = str(raw.get("id") or "").strip().lower()
+        if not re.fullmatch(CUSTOM_SERVICE_ID_PATTERN, service_id):
+            raise ValueError(f"custom_services[{index}].id must be a lowercase slug (a-z, 0-9, -, _)")
+        if service_id in BUILTIN_SERVICE_IDS or service_id in parsed:
+            raise ValueError(f"custom_services[{index}].id conflicts with an existing service: {service_id}")
+        name = str(raw.get("name") or "").strip()
+        if not name or len(name) > 60:
+            raise ValueError(f"custom_services.{service_id}.name is required and must be at most 60 characters")
+        group = str(raw.get("group") or name).strip()
+        if not group or len(group) > 60:
+            raise ValueError(f"custom_services.{service_id}.group must be at most 60 characters")
+        row_label = str(raw.get("row_label") or name).strip()
+        if not row_label or len(row_label) > 60:
+            raise ValueError(f"custom_services.{service_id}.row_label must be at most 60 characters")
+        health_url = normalize_custom_service_url(raw.get("health_url"), f"custom_services.{service_id}.health_url")
+        raw_open = raw.get("open_url")
+        open_url = normalize_custom_service_url(raw_open, f"custom_services.{service_id}.open_url") if raw_open else None
+        spec: dict = {
+            "name": name,
+            "group": group,
+            "row_label": row_label,
+            "health_url": health_url,
+            "open_url": open_url,
+            "custom": True,
+        }
+        raw_port = raw.get("port")
+        if raw_port not in (None, ""):
+            if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not 1 <= raw_port <= 65535:
+                raise ValueError(f"custom_services.{service_id}.port must be an integer from 1 to 65535")
+            spec["port"] = raw_port
+        raw_script = raw.get("script")
+        if raw_script not in (None, ""):
+            script_path = Path(str(raw_script).strip())
+            if not script_path.is_absolute():
+                raise ValueError(f"custom_services.{service_id}.script must be an absolute path")
+            spec["script"] = script_path
+            raw_cwd = raw.get("working_directory")
+            if raw_cwd not in (None, ""):
+                cwd_path = Path(str(raw_cwd).strip())
+                if not cwd_path.is_absolute():
+                    raise ValueError(f"custom_services.{service_id}.working_directory must be an absolute path")
+                spec["working_directory"] = cwd_path
+            else:
+                spec["working_directory"] = script_path.parent
+            if "port" not in spec:
+                inferred_port = urlparse(health_url).port
+                if not inferred_port:
+                    raise ValueError(f"custom_services.{service_id}.port is required when script is set")
+                spec["port"] = int(inferred_port)
+            raw_stdout = raw.get("stdout")
+            raw_stderr = raw.get("stderr")
+            spec["stdout"] = Path(str(raw_stdout).strip()) if raw_stdout else (LOG_DIR / f"{service_id}.out.log")
+            spec["stderr"] = Path(str(raw_stderr).strip()) if raw_stderr else (LOG_DIR / f"{service_id}.err.log")
+        parsed[service_id] = spec
+    return parsed
+
+
 def service_definitions(config: dict) -> dict[str, dict]:
     openwebui_root = Path(config.get("openwebui_root", str(DEFAULT_OPENWEBUI_ROOT))).resolve()
     openterminal_root = openwebui_root / "OpenTerminal"
@@ -976,7 +1071,7 @@ def service_definitions(config: dict) -> dict[str, dict]:
     openwebui_port = int(urlparse(config["openwebui_url"]).port or 8181)
     librechat_port = int(urlparse(config["librechat_url"]).port or 3080)
     terminal_endpoint = config["openterminal_url"].rstrip("/")
-    return {
+    definitions = {
         "openwebui": {
             "name": "OpenWebUI",
             "script": openwebui_root / "Start-OpenWebUI.ps1",
@@ -1013,6 +1108,9 @@ def service_definitions(config: dict) -> dict[str, dict]:
             "open_url": config["vane_url"],
         },
     }
+    for service_id, spec in (config.get("_custom_services") or {}).items():
+        definitions[service_id] = dict(spec)
+    return definitions
 
 
 def url_is_live(url: str, timeout: float = 1.5) -> bool:
@@ -1266,6 +1364,9 @@ def service_status(config: dict, *, timeout: float = 1.5, parallel: bool = False
         return service_id, {
             "id": service_id,
             "name": spec["name"],
+            "custom": bool(spec.get("custom", False)),
+            "group": spec.get("group", ""),
+            "row_label": spec.get("row_label", spec["name"]),
             "live": live,
             "open_url": spec["open_url"],
             "managed": managed,
@@ -1999,7 +2100,7 @@ def control_service(config: dict, service_id: str, action: str) -> dict:
     if action not in {"start", "stop", "restart"}:
         raise ValueError("Service action must be start, stop, or restart")
     definitions = service_definitions(config)
-    if service_id not in definitions:
+    if service_id not in definitions or "script" not in definitions[service_id]:
         raise KeyError("Unknown service")
     spec = definitions[service_id]
     llama_mayhem = bool(config.get("llama_mayhem", False))
@@ -2172,8 +2273,9 @@ def load_config() -> dict:
     config["_opencode"] = load_opencode_settings(raw_opencode, user_settings)
     config["_goose"] = load_goose_settings(config.get("goose"))
     config["_swampnet"] = load_swampnet_settings(config.get("swampnet"))
+    config["_custom_services"] = load_custom_services(config.get("custom_services"))
     config["_networks"] = [ipaddress.ip_network(value, strict=False) for value in config["allowed_networks"]]
-    config["_models_path"] = (APP_DIR / config["models_file"]).resolve()
+    config["_models_path"] = (CONFIG_PATH.parent / config["models_file"]).resolve()
     return config
 
 
@@ -4458,6 +4560,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "librechat_url": self.server.config["librechat_url"],
                 "vane_enabled": self.server.config["vane_enabled"],
                 "vane_url": self.server.config["vane_url"],
+                "has_custom_services": bool(self.server.config.get("_custom_services")),
                 "goose_available": bool(resolve_goose_app(self.server.config.get("_goose"))),
                 "swampnet_available": bool(resolve_swampnet_app(self.server.config.get("_swampnet"))),
                 "opencode_available": bool(
@@ -4531,7 +4634,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             })
             return
         if route == "/api/services":
-            self._json(HTTPStatus.OK, service_status(self.server.config))
+            self._json(HTTPStatus.OK, service_status(self.server.config, parallel=True))
             return
         if route == "/api/resources":
             self._json(HTTPStatus.OK, system_resources())
@@ -4642,7 +4745,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         try:
             body = self._read_json()
-            service_match = re.fullmatch(r"/api/services/(openwebui|openterminal|librechat)/(start|stop|restart)", route)
+            service_match = re.fullmatch(r"/api/services/([a-z0-9][a-z0-9_-]{0,47})/(start|stop|restart)", route)
             if service_match:
                 with self.server.service_lock:
                     item = control_service(self.server.config, service_match.group(1), service_match.group(2))

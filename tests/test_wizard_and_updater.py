@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -408,6 +409,92 @@ class GitHubUpdaterTests(unittest.TestCase):
             self.assertEqual([p["name"] for p in profiles], ["Medium Effort", "High Effort", "Extra High Effort", "Low Effort"])
             self.assertIn("--chat-template-kwargs", profiles[0]["extra_args"])
             self.assertIn("medium", profiles[0]["extra_args"][1])
+
+    def test_custom_services_validation_grouping_and_setup_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "Start-Custom.ps1"
+            script.write_text("# test\n", encoding="utf-8")
+            parsed = app.load_custom_services([
+                {
+                    "id": "router_local",
+                    "name": "Router Local",
+                    "group": "Router",
+                    "row_label": "Local :8775",
+                    "port": 8775,
+                    "health_url": "http://127.0.0.1:8775/health",
+                    "open_url": "http://127.0.0.1:8775/health",
+                    "script": str(script),
+                },
+                {
+                    "id": "router_mcp",
+                    "name": "Router MCP",
+                    "group": "Router",
+                    "row_label": "MCP :8770",
+                    "port": 8770,
+                    "health_url": "http://127.0.0.1:8770/health",
+                    "open_url": "http://127.0.0.1:8770/guide",
+                    "script": str(script),
+                },
+            ])
+            self.assertEqual(set(parsed.keys()), {"router_local", "router_mcp"})
+            self.assertEqual(parsed["router_local"]["group"], "Router")
+            self.assertTrue(parsed["router_local"]["custom"])
+            with self.assertRaises(ValueError):
+                app.load_custom_services([{"id": "openwebui", "name": "Dup", "health_url": "http://127.0.0.1:8181"}])
+
+            # setup.py save_setup preserves custom_services on re-run
+            server_dir = root / "llama"
+            server_dir.mkdir()
+            (server_dir / "llama-server.exe").write_bytes(b"")
+            cfg_path = root / "config.json"
+            models_path = root / "models.json"
+            settings_path = root / "settings.json"
+            cfg_path.write_text(json.dumps({
+                "custom_services": [{"id": "router_local", "name": "Router", "health_url": "http://127.0.0.1:8775/health"}],
+            }), encoding="utf-8")
+            with (
+                mock.patch.object(first_run, "CONFIG_PATH", cfg_path),
+                mock.patch.object(first_run, "MODELS_PATH", models_path),
+                mock.patch.object(first_run, "SETTINGS_PATH", settings_path),
+            ):
+                first_run.save_setup(server_dir / "llama-server.exe")
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["custom_services"][0]["id"], "router_local")
+
+    def test_data_dir_resolution_and_updater_preserves_data_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            (data_dir / "config.json").write_text('{"keep": "data"}', encoding="utf-8")
+            with mock.patch.object(app, "APP_DIR", root), mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LAUNCHPAD_DATA_DIR", None)
+                self.assertEqual(app._resolve_data_dir(), data_dir)
+            self.assertIn("data", github_updater.PRESERVED_NAMES)
+
+    def test_swampnet_api_contract_fields_present_in_catalog_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf = root / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 64)
+            models_path = root / "models.json"
+            models_path.write_text(json.dumps({"version": 1, "models": []}), encoding="utf-8")
+            lib = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+            registry = app.ModelRegistry(models_path, lib)
+            registry.add_model({
+                "name": "Qwen 4",
+                "family": "Qwen",
+                "model_path": str(gguf),
+                "preset_id": "qwen4-35b-a3b",
+            })
+            items = registry.catalog()
+            self.assertTrue(items)
+            # Exact fields Swampnet's app/launchpad.py reads from /api/catalog
+            for key in ("id", "model_id", "name", "group", "family", "mode", "vision", "recommended", "generation", "engine", "model_engine"):
+                self.assertIn(key, items[0])
+            self.assertIn("context", items[0]["recommended"])
+            self.assertIn("reasoning", items[0]["generation"])
 
 
 if __name__ == "__main__":

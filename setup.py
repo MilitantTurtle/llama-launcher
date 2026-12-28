@@ -14,9 +14,22 @@ import wizard as setup_wizard
 
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = APP_DIR / "config.json"
-SETTINGS_PATH = APP_DIR / "settings.json"
-MODELS_PATH = APP_DIR / "models.json"
+
+
+def _resolve_data_dir() -> Path:
+    override = os.environ.get("LAUNCHPAD_DATA_DIR", "").strip()
+    if override:
+        return Path(override).resolve()
+    candidate = APP_DIR / "data"
+    if (candidate / "config.json").is_file() or (candidate / "settings.json").is_file():
+        return candidate
+    return APP_DIR
+
+
+DATA_DIR = _resolve_data_dir()
+CONFIG_PATH = DATA_DIR / "config.json"
+SETTINGS_PATH = DATA_DIR / "settings.json"
+MODELS_PATH = DATA_DIR / "models.json"
 PRESET_LIBRARY_PATH = APP_DIR / "preset-library.json"
 AUTOMATIC_DEVICE = "auto"
 CPU_DEVICE = "none"
@@ -332,6 +345,8 @@ def save_setup(
                     continue
                 if isinstance(previous.get(key), dict):
                     config[key] = previous[key]
+            if isinstance(previous.get("custom_services"), list):
+                config["custom_services"] = previous["custom_services"]
             previous_server = previous.get("server")
             previous_builds = previous_server.get("builds") if isinstance(previous_server, dict) else None
             if isinstance(previous_builds, dict):

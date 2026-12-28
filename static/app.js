@@ -20,6 +20,7 @@ const state = {
   services: {},
   servicesEnabled: true,
   vaneEnabled: true,
+  hasCustomServices: false,
   resources: {},
   localFilePicker: false,
   serverBuilds: [],
@@ -143,6 +144,114 @@ async function request(path, options = {}) {
   return payload;
 }
 
+function updateHeroRowLayout() {
+  const heroRow = document.querySelector(".hero-button-row");
+  if (!heroRow) return;
+  const visibleDirect = Array.from(heroRow.children).filter(
+    (node) => !node.classList.contains("hidden") && !node.classList.contains("settings-cog") && !node.classList.contains("custom-services-host")
+  ).length;
+  const visibleCustom = el("custom-services-host")?.querySelectorAll(":scope > .service-launcher").length || 0;
+  const totalCards = visibleDirect + visibleCustom;
+  heroRow.classList.toggle("two-rows", totalCards > 4);
+  if (totalCards > 4) {
+    heroRow.classList.add("app-cards-3");
+  }
+}
+
+function renderCustomServices() {
+  const host = el("custom-services-host");
+  if (!host) return;
+  const customList = Object.values(state.services || {}).filter((svc) => svc && svc.custom);
+  if (!customList.length) {
+    if (host.innerHTML) host.innerHTML = "";
+    updateHeroRowLayout();
+    return;
+  }
+  const groups = new Map();
+  for (const svc of customList) {
+    const groupName = svc.group || svc.name;
+    if (!groups.has(groupName)) groups.set(groupName, []);
+    groups.get(groupName).push(svc);
+  }
+  const expandedIds = new Set(
+    Array.from(host.querySelectorAll(".service-launcher.expanded")).map((node) => node.id)
+  );
+  const serviceLabel = (svc) => (svc?.live
+    ? svc.managed
+      ? "Connected · managed"
+      : svc.control_note === "Status only"
+        ? "Connected"
+        : "Connected · external"
+    : "Disconnected");
+
+  host.innerHTML = Array.from(groups.entries()).map(([groupName, items], idx) => {
+    const launcherId = `custom-service-launcher-${idx}`;
+    const summaryId = `custom-service-summary-${idx}`;
+    const primary = items[0];
+    const anyLive = items.some((item) => item.live);
+    const liveCount = items.filter((item) => item.live).length;
+    const summaryState = items.length > 1
+      ? anyLive ? `${liveCount}/${items.length} online` : "Disconnected"
+      : serviceLabel(primary);
+    const mainLinkHref = primary.open_url || "#";
+    const mainTag = primary.open_url
+      ? `<a class="service-main-link" href="${escapeHtml(mainLinkHref)}" target="_blank" rel="noreferrer" title="Open ${escapeHtml(groupName)}">`
+      : `<div class="service-main-link">`;
+    const mainClose = primary.open_url ? `</a>` : `</div>`;
+    const isExpanded = expandedIds.has(launcherId);
+    const rowsHtml = items.map((svc) => {
+      const openBtn = svc.open_url
+        ? `<a class="button service-open-link" href="${escapeHtml(svc.open_url)}" target="_blank" rel="noreferrer">Open</a>`
+        : "";
+      const hasControls = svc.control_note !== "Status only";
+      const ctrlBtns = hasControls
+        ? `<button class="button secondary service-action" type="button" data-service="${escapeHtml(svc.id)}" data-action="start">Start</button>
+           <button class="button secondary service-action" type="button" data-service="${escapeHtml(svc.id)}" data-action="stop">Stop</button>
+           <button class="button secondary service-action" type="button" data-service="${escapeHtml(svc.id)}" data-action="restart">Restart</button>`
+        : "";
+      return `
+        <div class="service-control-row">
+          <span class="connection-dot ${svc.live ? "online" : ""}"></span>
+          <div class="service-control-copy">
+            <strong>${escapeHtml(svc.row_label || svc.name)}</strong>
+            <small id="custom-service-state-${escapeHtml(svc.id)}">${escapeHtml(serviceLabel(svc))}</small>
+          </div>
+          <div class="service-control-actions">
+            ${openBtn}${ctrlBtns}
+          </div>
+        </div>
+      `;
+    }).join("");
+    return `
+      <div class="service-launcher${isExpanded ? " expanded" : ""}" id="${launcherId}">
+        <div class="connection-card service-card service-split">
+          ${mainTag}
+            <span class="connection-dot ${anyLive ? "online" : ""}"></span>
+            <span class="service-summary-copy">
+              <small>${escapeHtml(groupName.toUpperCase())}</small>
+              <strong>${escapeHtml(summaryState)}</strong>
+            </span>
+            <span class="service-caret" aria-hidden="true">⌄</span>
+          ${mainClose}
+          <button class="service-menu-toggle" id="${summaryId}" type="button" aria-expanded="${isExpanded ? "true" : "false"}" aria-label="Open ${escapeHtml(groupName)} controls" title="${escapeHtml(groupName)} controls">
+            <span class="service-caret" aria-hidden="true">&#8964;</span>
+          </button>
+        </div>
+        <div class="services-panel">${rowsHtml}</div>
+      </div>
+    `;
+  }).join("");
+
+  host.querySelectorAll(".service-menu-toggle").forEach((btn) => {
+    const launcher = btn.closest(".service-launcher");
+    btn.addEventListener("click", () => toggleServiceLauncher(launcher.id, btn.id));
+  });
+  host.querySelectorAll(".service-action").forEach((btn) => {
+    btn.addEventListener("click", () => controlExternalService(btn));
+  });
+  updateHeroRowLayout();
+}
+
 function renderServices() {
   const openwebui = state.services.openwebui;
   const openterminal = state.services.openterminal;
@@ -169,6 +278,7 @@ function renderServices() {
   if (librechat?.open_url) el("librechat-link").href = librechat.open_url;
   if (librechat?.open_url) el("librechat-direct-link").href = librechat.open_url;
   if (state.services.vane?.open_url) el("vane-link").href = state.services.vane.open_url;
+  renderCustomServices();
   document.querySelectorAll(".service-action").forEach((button) => {
     const service = state.services[button.dataset.service];
     const permission = `can_${button.dataset.action}`;
@@ -207,7 +317,7 @@ async function refreshResources() {
 }
 
 async function refreshServices() {
-  if (!state.servicesEnabled && !state.vaneEnabled) return;
+  if (!state.servicesEnabled && !state.vaneEnabled && !state.hasCustomServices) return;
   try {
     state.services = await request("/api/services");
   } catch (error) {
@@ -224,9 +334,9 @@ async function controlExternalService(button) {
     openwebui: "openwebui-detail-state",
     openterminal: "openterminal-state",
     librechat: "librechat-detail-state",
-  }[serviceId];
+  }[serviceId] || `custom-service-state-${serviceId}`;
   const progress = { start: "Starting…", stop: "Stopping…", restart: "Restarting…" };
-  el(labelId).textContent = progress[action] || "Working…";
+  if (el(labelId)) el(labelId).textContent = progress[action] || "Working…";
   try {
     const result = await request(`/api/services/${serviceId}/${action}`, { method: "POST", body: "{}" });
     state.services[serviceId] = result;
@@ -2610,10 +2720,10 @@ async function initialize() {
     el("librechat-link").href = session.librechat_url;
     el("librechat-direct-link").href = session.librechat_url;
     state.vaneEnabled = session.vane_enabled;
+    state.hasCustomServices = Boolean(session.has_custom_services);
     el("vane-link").classList.toggle("hidden", !state.vaneEnabled);
     el("vane-link").href = session.vane_url;
-    const heroRow = document.querySelector(".hero-button-row");
-    heroRow?.classList.toggle("two-rows", heroRow.querySelectorAll(":scope > :not(.hidden):not(.settings-cog)").length > 4);
+    updateHeroRowLayout();
     state.performanceDefaults = session.performance_defaults;
     state.cacheTypes = session.cache_types;
     state.localFilePicker = Boolean(session.local_file_picker);

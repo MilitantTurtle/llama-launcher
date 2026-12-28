@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 .launchpad/
+data/
 .coverage
 htmlcov/
 .env

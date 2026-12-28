@@ -30,6 +30,7 @@
   "swampnet": {
     "app": ""
   },
+  "custom_services": [],
   "server": {
     "executable": "C:\\path\\to\\llama-server.exe",
     "builds": {},

@@ -73,7 +73,8 @@ h1 span { color: var(--violet); }
 .subtitle { color: var(--muted); margin: 0; font-size: 1.02rem; }
 .hero-actions { position: relative; flex: 0 1 980px; width: min(980px, 70vw); min-width: 780px; display: grid; gap: 10px; }
 .hero-button-row { display: grid; grid-template-columns: minmax(150px, .9fr) minmax(180px, 1.05fr) minmax(180px, 1.05fr) minmax(140px, .8fr) 48px; align-items: stretch; gap: 10px; }
-.hero-button-row > .connection-card, .hero-button-row > .service-launcher, .hero-button-row > .vane-card, .hero-button-row > .app-launch-card { width: 100%; min-width: 0; }
+.hero-button-row > .connection-card, .hero-button-row > .service-launcher, .hero-button-row > .vane-card, .hero-button-row > .app-launch-card, .custom-services-host > .service-launcher { width: 100%; min-width: 0; }
+.custom-services-host { display: contents; }
 .hero-button-row .service-card { width: 100%; min-width: 0; }
 .hero-button-row .settings-cog { width: 100%; height: auto; min-height: 100%; }
 .hero { transition: margin-bottom .18s ease; }

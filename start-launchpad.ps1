@@ -18,7 +18,8 @@ if (-not $Python) {
     exit 1
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $AppDirectory 'config.json'))) {
+$HasConfig = (Test-Path -LiteralPath (Join-Path $AppDirectory 'config.json')) -or (Test-Path -LiteralPath (Join-Path $AppDirectory 'data\config.json'))
+if (-not $HasConfig) {
     & $Python.FullName (Join-Path $AppDirectory 'setup.py')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
