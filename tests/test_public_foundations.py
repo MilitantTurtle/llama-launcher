@@ -216,20 +216,20 @@ class SafetyTests(unittest.TestCase):
     def test_native_file_picker_uses_the_accepted_connection_endpoints(self) -> None:
         with mock.patch.object(app.socket, "getaddrinfo", side_effect=OSError("unavailable")):
             self.assertTrue(
-                app.is_local_machine_address("192.168.1.160", "192.168.1.160")
+                app.is_local_machine_address("192.168.1.50", "192.168.1.50")
             )
             self.assertTrue(
-                app.is_local_machine_address("::ffff:192.168.1.160", "192.168.1.160")
+                app.is_local_machine_address("::ffff:192.168.1.50", "192.168.1.50")
             )
             self.assertFalse(
-                app.is_local_machine_address("192.168.1.181", "192.168.1.160")
+                app.is_local_machine_address("192.168.1.60", "192.168.1.50")
             )
 
     def test_request_handler_passes_its_local_connection_endpoint(self) -> None:
         handler = object.__new__(app.RequestHandler)
-        handler.client_address = ("192.168.1.160", 50000)
+        handler.client_address = ("192.168.1.50", 50000)
         handler.connection = mock.Mock()
-        handler.connection.getsockname.return_value = ("192.168.1.160", 8766)
+        handler.connection.getsockname.return_value = ("192.168.1.50", 8766)
         with mock.patch.object(app.socket, "getaddrinfo", side_effect=OSError("unavailable")):
             self.assertTrue(handler._client_is_local_machine())
 

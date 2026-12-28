@@ -103,6 +103,9 @@ h1 span { color: var(--violet); }
 @media (min-width: 901px) {
   .hero-button-row.app-cards-1 { grid-template-columns: minmax(140px, .9fr) minmax(160px, 1fr) minmax(160px, 1fr) minmax(130px, .8fr) minmax(120px, .75fr) 48px; }
   .hero-button-row.app-cards-2 { grid-template-columns: repeat(6, minmax(0, 1fr)) 48px; }
+  .hero-button-row.app-cards-3 { grid-template-columns: repeat(4, minmax(0, 1fr)) 48px; }
+  .hero-button-row.app-cards-3 .settings-cog { grid-column: 5; grid-row: 1; }
+  .hero-button-row.app-cards-3.two-rows .settings-cog { grid-row: 1 / span 2; }
 }
 .connection-dot { width: 10px; height: 10px; border-radius: 50%; background: #596070; box-shadow: 0 0 0 5px rgba(89, 96, 112, 0.12); }
 .connection-dot.online { background: var(--green); box-shadow: 0 0 0 5px rgba(110, 231, 183, 0.12), 0 0 20px rgba(110, 231, 183, 0.48); }
@@ -332,6 +335,7 @@ h1 span { color: var(--violet); }
 .selected-profile-summary > div:first-child { min-width: 0; display: grid; gap: 3px; }
 .selected-profile-summary strong { font-size: .9rem; }
 .selected-profile-summary small { color: var(--muted); font-size: .72rem; }
+.selected-profile-summary .settings-note { flex: 0 1 60%; line-height: 1.45; }
 .card-actions { display: flex; gap: 7px; }
 .profile-panel > .card-actions { flex-wrap: wrap; justify-content: flex-end; align-items: center; padding: 2px 0; }
 .state-label { color: #626979; font-size: .7rem; font-weight: 800; text-transform: uppercase; letter-spacing: .08em; }

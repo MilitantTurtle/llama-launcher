@@ -61,11 +61,22 @@ function fillServerBuildSelect(select, selectedId) {
   select.value = builds.some((build) => build.id === selectedId) ? selectedId : "default";
 }
 
+// Builds with `only_files` in config.json (such as NVIDIA's Dory build) serve only the GGUFs whose file name matches.
+function buildReservedFor(build, filename) {
+  if (!build.only_files) return false;
+  try {
+    return new RegExp(build.only_files, "i").test(filename);
+  } catch {
+    return false; // a pattern only Python understands; the server still checks it
+  }
+}
+
 function suggestServerBuild(path) {
   const select = el("add-model-build");
   const filename = path.split(/[\\/]/).pop() || "";
   const prism = state.serverBuilds.find((build) => build.id === "prismml");
-  const suggestion = prism && PRISM_ONLY_QUANT.test(filename) ? prism.id : "default";
+  const reserved = state.serverBuilds.find((build) => buildReservedFor(build, filename));
+  const suggestion = reserved ? reserved.id : prism && PRISM_ONLY_QUANT.test(filename) ? prism.id : "default";
   if (select.value === addModelBuildAutofill) {
     select.value = suggestion;
     addModelBuildAutofill = suggestion;
@@ -401,6 +412,8 @@ function modelsFromCatalog() {
         engine: profile.model_engine || "llama.cpp",
         strataAvailable: Boolean(profile.strata_available),
         trayVisible: profile.tray_visible !== false,
+        file: profile.model_file || "",
+        settingsNote: profile.settings_note || "",
         profiles: [],
       });
     }
@@ -861,6 +874,13 @@ function modelCard(model) {
       <small>${visionFor(selected) ? "Image input enabled" : "Text only"}${selected.mtp_supported && mtpFor(selected) ? " · MTP on" : ""} · ${escapeHtml(selected.mode)}</small>
     </div>`;
 
+  if (model.settingsNote) {
+    const note = document.createElement("small");
+    note.className = "settings-note";
+    note.textContent = model.settingsNote;
+    selection.appendChild(note);
+  }
+
   const actions = document.createElement("div");
   actions.className = "card-actions";
   const groupModelButton = document.createElement("button");
@@ -885,15 +905,18 @@ function modelCard(model) {
       if (viewEngine === "strata") buildSelect.value = "strata";
     }
     // Grey out choices this card has no profiles for: Strata without Strata profiles, every llama.cpp build when
-    // the card only has Strata profiles, and a special build (PrismML) the card's file does not need.
+    // the card only has Strata profiles, and a special build (PrismML, or one with `only_files`) the card's file does not need.
     const hasLlamaProfiles = model.profiles.some((profile) => (profile.engine || "llama.cpp") === "llama.cpp");
     const prismOnly = PRISM_ONLY_FILE.test(model.quant || "");
+    const reservedBuild = state.serverBuilds.find((build) => buildReservedFor(build, model.file));
     [...buildSelect.options].forEach((option) => {
       let reason = "";
       if (option.value === "strata") {
         if (!model.hasStrata) reason = "this card has no Strata profiles";
       } else if (!hasLlamaProfiles) {
         reason = "this card has no llama.cpp profiles";
+      } else if (reservedBuild) {
+        if (option.value !== reservedBuild.id) reason = `this model needs the ${reservedBuild.label} build`;
       } else if (option.value === "default" && prismOnly) {
         reason = "this file needs the PrismML build";
       } else if (option.value !== "default" && option.value !== model.serverBuild && !(option.value === "prismml" && prismOnly)) {
@@ -1544,12 +1567,12 @@ function updatePresetFieldGuidance() {
     detail.textContent = "Each copied profile keeps its own context, sampling, reasoning, and performance settings (KV cache, batch, fit). Image profiles are skipped when there is no projector, and MTP is kept only if this model has an MTP head.";
   } else {
     setPresetFieldState("profile_name", "ignored");
-    for (const fieldName of ["context", "vision", "no_mmap"]) setPresetFieldState(fieldName, "manual");
-    for (const fieldName of ["reasoning", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"]) {
+    for (const fieldName of ["vision", "no_mmap"]) setPresetFieldState(fieldName, "manual");
+    for (const fieldName of ["context", "reasoning", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"]) {
       setPresetFieldState(fieldName, presetCoverageState(fieldName, profiles));
     }
     heading.textContent = "Preset import is on — highlighted controls show what will be saved";
-    detail.textContent = "From preset replaces the visible value. Your value remains manual. Fallback fills only profiles that omit a setting. Ignored is not saved. Model details above, context, vision, and memory mapping always remain yours.";
+    detail.textContent = "From preset replaces the visible value. Your value remains manual. Fallback fills only profiles that omit a setting. Ignored is not saved. Model details above, vision, and memory mapping always remain yours, and so does context unless it is marked From preset.";
   }
   summary.replaceChildren(heading, detail);
   summary.classList.remove("hidden");
@@ -1567,6 +1590,7 @@ function presetSettingText(profile) {
   };
   const values = {...profile.sampling, ...profile.generation};
   const settings = Object.entries(values).map(([key, value]) => `${labels[key] || key} ${value}`);
+  if (profile.context) settings.unshift(`ctx ${Number(profile.context).toLocaleString()}`);
   if (profile.reasoning) settings.push(`reasoning ${profile.reasoning}`);
   return settings.join(" · ");
 }
@@ -1706,7 +1730,9 @@ function renderPresetChoiceDetails() {
   el("preset-match-profiles").replaceChildren(...items);
   el("preset-match-note").textContent = choice?.kind === "card"
     ? "Copied profiles bring their own context. The context field above is not used."
-    : "Context is independent of model-card presets and remains at the selected value above.";
+    : currentPresetMatch?.profiles.some((profile) => profile.context)
+      ? "These profiles bring their own context. The context field above is not used for them."
+      : "Context is independent of model-card presets and remains at the selected value above.";
 }
 
 function renderPresetMatch(result, key) {
@@ -2125,9 +2151,11 @@ async function initialize() {
     state.servicesEnabled = session.openwebui_enabled;
     el("goose-open").classList.toggle("hidden", !session.goose_available);
     el("opencode-open").classList.toggle("hidden", !session.opencode_available);
-    const appCards = Number(Boolean(session.goose_available)) + Number(Boolean(session.opencode_available));
+    el("swampnet-open").classList.toggle("hidden", !session.swampnet_available);
+    const appCards = [session.goose_available, session.opencode_available, session.swampnet_available].filter(Boolean).length;
     document.querySelector(".hero-button-row")?.classList.toggle("app-cards-1", appCards === 1);
     document.querySelector(".hero-button-row")?.classList.toggle("app-cards-2", appCards === 2);
+    document.querySelector(".hero-button-row")?.classList.toggle("app-cards-3", appCards === 3);
     el("service-launcher").classList.toggle("hidden", !state.servicesEnabled);
     el("librechat-launcher").classList.toggle("hidden", !state.servicesEnabled);
     el("openwebui-link").href = session.openwebui_url;
@@ -2137,6 +2165,8 @@ async function initialize() {
     state.vaneEnabled = session.vane_enabled;
     el("vane-link").classList.toggle("hidden", !state.vaneEnabled);
     el("vane-link").href = session.vane_url;
+    const heroRow = document.querySelector(".hero-button-row");
+    heroRow?.classList.toggle("two-rows", heroRow.querySelectorAll(":scope > :not(.hidden):not(.settings-cog)").length > 4);
     state.performanceDefaults = session.performance_defaults;
     state.cacheTypes = session.cache_types;
     state.localFilePicker = Boolean(session.local_file_picker);

@@ -310,12 +310,34 @@ def load_server_builds(raw_builds) -> dict[str, dict]:
         note = spec.get("note", "")
         if not isinstance(note, str) or len(note) > 200:
             raise ValueError(f"server.builds.{build_id}.note must be a string up to 200 characters")
+        only_files = spec.get("only_files", "")
+        if not isinstance(only_files, str) or len(only_files) > 200:
+            raise ValueError(f"server.builds.{build_id}.only_files must be a file name pattern")
+        try:
+            re.compile(only_files)
+        except re.error as error:
+            raise ValueError(f"server.builds.{build_id}.only_files is not a valid pattern: {error}") from None
         builds[build_id] = {
             "label": label.strip(),
             "executable": str(executable_path),
             "note": note.strip(),
+            "only_files": only_files,
         }
     return builds
+
+
+def check_build_for_file(builds: dict, build_id: str, model_path: str) -> None:
+    """A build with `only_files` is tied to the matching GGUFs: no other model can use it, and they need it."""
+    filename = Path(model_path).name
+    for other_id, build in builds.items():
+        pattern = build.get("only_files")
+        if not pattern:
+            continue
+        matches = re.search(pattern, filename, re.IGNORECASE) is not None
+        if other_id == build_id and not matches:
+            raise ValueError(f"The {build['label']} build is reserved for its own models and cannot run {filename}")
+        if other_id != build_id and matches:
+            raise ValueError(f"{filename} needs the {build['label']} build")
 
 
 def load_opencode_settings(raw_opencode: dict | None, user_settings: dict | None = None) -> dict | None:
@@ -691,6 +713,35 @@ def open_goose_app(goose: dict | None, open_path=None) -> str:
     app_path = resolve_goose_app(goose)  # looked up on every click, like OpenCode
     if not app_path:
         raise FileNotFoundError(f"Goose not found: {(goose or {}).get('app') or 'goose.app is not set'}")
+    launcher(app_path)  # noqa: S606 - user-configured local app
+    return app_path
+
+
+def load_swampnet_settings(raw) -> dict | None:
+    """Optional Swampnet shortcut (tray menu and launcher page). Off unless config.json sets `swampnet.app`."""
+    if raw in (None, {}):
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("swampnet config must be a JSON object")
+    app_path = normalize_optional_path(raw.get("app", ""), "Swampnet")
+    if app_path and not Path(app_path).is_absolute():
+        raise ValueError("swampnet.app must be an absolute path")
+    return {"app": app_path} if app_path else None
+
+
+def resolve_swampnet_app(swampnet: dict | None) -> str | None:
+    app_path = (swampnet or {}).get("app") or ""
+    return app_path if app_path and Path(app_path).is_file() else None
+
+
+def open_swampnet_app(swampnet: dict | None, open_path=None) -> str:
+    """Start Swampnet on this PC, or bring its window up if it is already running (Swampnet.bat does both)."""
+    launcher = open_path or getattr(os, "startfile", None)
+    if launcher is None:
+        raise RuntimeError("Launching apps directly is only supported on Windows")
+    app_path = resolve_swampnet_app(swampnet)
+    if not app_path:
+        raise FileNotFoundError(f"Swampnet not found: {(swampnet or {}).get('app') or 'swampnet.app is not set'}")
     launcher(app_path)  # noqa: S606 - user-configured local app
     return app_path
 
@@ -1577,7 +1628,7 @@ def recommend_quants_for_system(
         starter_picks = [
             {"use_case": "Fast full-GPU all-rounder", "model": "Qwen 3.5 9B / Gemma 4 E4B", "quant": "Q4_K_M or UD-Q4_K_XL", "notes": "Keeps all layers in 8 GB VRAM."},
             {"use_case": "Best coding & reasoning (MoE offload)" if ram_gib >= 24 else "Compact 12B tight GPU fit", "model": "Qwen 4 35B A3B GSQ-RCO" if ram_gib >= 24 else "Gemma 4 12B QAT", "quant": "IQ3_XXS + BF16/Q8_0 --ple" if ram_gib >= 24 else "Q4_0", "notes": "Uses SSD n-gram (--ple) + RAM offload with batch/ubatch 2048." if ram_gib >= 24 else "Tight VRAM fit; avoid spilling to system RAM."},
-            {"use_case": "Experimental 27B full-GPU", "model": "Ternary Bonsai 2 27B", "quant": "PTQ1_0 (PrismML fork)", "notes": "Use PrismML build, -ngl 99, --fit off, batch 512/256, 32K max context."},
+            {"use_case": "Experimental 27B full-GPU", "model": "Ternary Bonsai 2.5 27B", "quant": "PTQ1_0 (PrismML fork)", "notes": "Use PrismML build, -ngl 99, --fit off, batch 512/256, 32K max context."},
         ]
     elif vram_gib >= 3.5:
         tier_name = "Entry GPU (4–6 GB VRAM)"
@@ -1624,7 +1675,7 @@ def sourcing_guide_payload() -> dict:
             {
                 "name": "PrismML llama.cpp fork (Ternary only)",
                 "url": "https://huggingface.co/prism-ml",
-                "summary": "Only needed if you run PTQ1_0 / PQ2_0 ternary models (such as Ternary Bonsai 2 27B). Extract to its own folder and add it under server.builds in config.json so Launchpad switches builds per model card.",
+                "summary": "Only needed if you run PTQ1_0 / PQ2_0 ternary models (such as Ternary Bonsai 2.5 27B). Extract to its own folder and add it under server.builds in config.json so Launchpad switches builds per model card.",
             },
         ],
         "model_sources": [
@@ -2100,6 +2151,7 @@ def load_config() -> dict:
     config["opencode_app_path"] = user_settings["opencode_app_path"]
     config["_opencode"] = load_opencode_settings(raw_opencode, user_settings)
     config["_goose"] = load_goose_settings(config.get("goose"))
+    config["_swampnet"] = load_swampnet_settings(config.get("swampnet"))
     config["_networks"] = [ipaddress.ip_network(value, strict=False) for value in config["allowed_networks"]]
     config["_models_path"] = (APP_DIR / config["models_file"]).resolve()
     return config
@@ -2335,6 +2387,9 @@ class ModelCardPresetLibrary:
                 raise ValueError(f"{entry_id}.profiles may be empty only when no documented preset exists")
             if profiles and preset_status == "no-documented-preset":
                 raise ValueError(f"{entry_id} cannot contain profiles when preset_status is no-documented-preset")
+            settings_note = entry.get("settings_note", "")
+            if not isinstance(settings_note, str) or len(settings_note) > 600:
+                raise ValueError(f"{entry_id}.settings_note must be text of at most 600 characters")
             profile_names: set[str] = set()
             for profile in profiles:
                 for key in ("name", "mode", "sampling"):
@@ -2355,6 +2410,15 @@ class ModelCardPresetLibrary:
                 if not isinstance(generation, dict) or not set(generation).issubset(GENERATION_KEYS):
                     raise ValueError(f"{entry_id}.{profile['name']}.generation contains unsupported fields")
                 normalize_options(generation)
+                # Optional, for models whose modes need their own context, memory settings or llama-server arguments.
+                if "context" in profile:
+                    normalize_options({"context": profile["context"]})
+                if "performance" in profile:
+                    performance = profile["performance"]
+                    if not isinstance(performance, dict) or set(performance) != set(PERFORMANCE_KEYS):
+                        raise ValueError(f"{entry_id}.{profile['name']}.performance must contain all supported performance fields")
+                    normalize_options(performance)
+                ModelRegistry._validate_extra_args(profile.get("extra_args"), f"{entry_id}.{profile['name']}.extra_args")
             entries.append(copy.deepcopy(entry))
         self.entries = entries
         self._by_id = {entry["id"]: entry for entry in entries}
@@ -2430,6 +2494,8 @@ class ModelCardPresetLibrary:
                     "reasoning": profile.get("reasoning"),
                     "sampling": profile["sampling"],
                     "generation": profile.get("generation", {}),
+                    "context": profile.get("context"),
+                    "performance": copy.deepcopy(profile.get("performance")),
                 }
                 for profile in entry["profiles"]
             ],
@@ -2537,10 +2603,13 @@ class ModelRegistry:
             raise ValueError(f"{model['id']}.mtp_supported must be true or false")
         if "mtp_draft_n_max" in model:
             draft_max = model["mtp_draft_n_max"]
-        if not isinstance(model.get("tray_hidden", False), bool):
-            raise ValueError(f"{model['id']}.tray_hidden must be true or false")
             if not isinstance(draft_max, int) or isinstance(draft_max, bool) or not 1 <= draft_max <= 16:
                 raise ValueError(f"{model['id']}.mtp_draft_n_max must be a whole number from 1 to 16")
+        if not isinstance(model.get("tray_hidden", False), bool):
+            raise ValueError(f"{model['id']}.tray_hidden must be true or false")
+        settings_note = model.get("settings_note", "")
+        if not isinstance(settings_note, str) or len(settings_note) > 600:
+            raise ValueError(f"{model['id']}.settings_note must be text of at most 600 characters")
         environment = model.get("environment", {})
         if not isinstance(environment, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in environment.items()):
             raise ValueError(f"{model['id']}.environment must contain string values")
@@ -2760,6 +2829,8 @@ class ModelRegistry:
                         "mtp_supported": profile_mtp_available(model, profile),
                         "mtp": bool(profile.get("mtp", False)),
                         "tray_visible": not model.get("tray_hidden", False),
+                        "model_file": Path(model["model_path"]).name,
+                        "settings_note": model.get("settings_note", ""),
                     })
             return items
 
@@ -3117,6 +3188,9 @@ class ModelRegistry:
                         "preset_source": "creator-reference" if preset.get("preset_status") == "reference" else "creator-model-card",
                     }
                     profile.update(normalize_options(library_profile.get("generation", {})))
+                    for key in ("context", "performance", "extra_args"):
+                        if key in library_profile:
+                            profile[key] = copy.deepcopy(library_profile[key])
                     if no_mmap:
                         profile["no_mmap"] = True
                     profiles.append(profile)
@@ -3157,6 +3231,8 @@ class ModelRegistry:
             if preset:
                 model["preset_library_id"] = preset["id"]
                 model["preset_source_url"] = preset["source"]["url"]
+                if preset.get("settings_note") and preset["profiles"]:
+                    model["settings_note"] = preset["settings_note"]
             if copy_source is not None:
                 model["profiles_copied_from"] = copy_source["id"]
             profile_ids = set(existing_profile_ids)
@@ -3434,6 +3510,7 @@ class LaunchManager:
             "label": "Default (Settings)",
             "executable": default_executable,
             "note": "",
+            "only_files": "",
             "available": Path(default_executable).is_file(),
         }]
         for build_id, build in self.config.get("_server_builds", {}).items():
@@ -3455,6 +3532,7 @@ class LaunchManager:
 
     def executable_for(self, model: dict) -> tuple[str, str]:
         build_id = model.get("server_build") or "default"
+        check_build_for_file(self.config.get("_server_builds", {}), build_id, model["model_path"])
         default_executable = self.config["server"]["executable"]
         if build_id == "default":
             return "default", default_executable
@@ -4339,13 +4417,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "vane_enabled": self.server.config["vane_enabled"],
                 "vane_url": self.server.config["vane_url"],
                 "goose_available": bool(resolve_goose_app(self.server.config.get("_goose"))),
+                "swampnet_available": bool(resolve_swampnet_app(self.server.config.get("_swampnet"))),
                 "opencode_available": bool(
                     (self.server.config.get("_opencode") or {}).get("app")
                     and resolve_opencode_app(self.server.config["_opencode"]["app"])
                 ),
                 "performance_defaults": performance_defaults(self.server.config["server"]),
                 "server_builds": [
-                    {key: build[key] for key in ("id", "label", "note", "available")}
+                    {key: build[key] for key in ("id", "label", "note", "only_files", "available")}
                     for build in self.server.manager.server_builds()
                 ],
                 "cache_types": CACHE_TYPES,
@@ -4489,12 +4568,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                     item = control_service(self.server.config, service_match.group(1), service_match.group(2))
                 self._json(HTTPStatus.ACCEPTED, item)
                 return
-            app_match = re.fullmatch(r"/api/apps/(goose|opencode)/open", route)
+            app_match = re.fullmatch(r"/api/apps/(goose|opencode|swampnet)/open", route)
             if app_match:
                 app_id = app_match.group(1)
-                LOGGER.info("Opening %s from the launcher page (%s)", "Goose" if app_id == "goose" else "OpenCode", self.client_address[0])
+                app_label = {"goose": "Goose", "opencode": "OpenCode", "swampnet": "Swampnet"}[app_id]
+                LOGGER.info("Opening %s from the launcher page (%s)", app_label, self.client_address[0])
                 if app_id == "goose":
                     open_goose_app(self.server.config.get("_goose"))
+                elif app_id == "swampnet":
+                    open_swampnet_app(self.server.config.get("_swampnet"))
                 else:
                     open_opencode_app(self.server.config.get("_opencode"))
                 self._json(HTTPStatus.ACCEPTED, {"ok": True, "app": app_id})
@@ -4617,6 +4699,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 requested_build = (body.get("server_build") or "default") if isinstance(body, dict) else "default"
                 if requested_build != "default" and requested_build not in self.server.config.get("_server_builds", {}):
                     raise ValueError(f"Unknown llama.cpp build: {requested_build}")
+                if isinstance(body, dict) and isinstance(body.get("model_path"), str):
+                    check_build_for_file(self.server.config.get("_server_builds", {}), requested_build, body["model_path"].strip())
                 item = self.server.registry.add_model(body)
                 self._json(HTTPStatus.CREATED, {"model": item, "catalog": self.server.registry.catalog()})
                 return
@@ -4632,6 +4716,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 build_id = body.get("server_build")
                 if build_id not in ("default", "strata") and build_id not in self.server.config.get("_server_builds", {}):
                     raise ValueError(f"Unknown llama.cpp build: {build_id}")
+                build_target = next((item for item in self.server.registry.data["models"] if item["id"] == body.get("id")), None)
+                if build_target is not None and build_id != "strata":
+                    check_build_for_file(self.server.config.get("_server_builds", {}), build_id, build_target["model_path"])
                 item = self.server.registry.update_model_build(body.get("id"), build_id)
                 self._json(HTTPStatus.OK, {"model": item, "catalog": self.server.registry.catalog()})
                 return
@@ -4757,6 +4844,7 @@ class WindowsTrayIcon:
     CMD_COPY_ALIAS = 1008
     CMD_APPLY_OPTIONS = 1009
     CMD_GOOSE = 1010
+    CMD_SWAMPNET = 1012
     CMD_LAUNCH_BASE = 2000
     CMD_SERVICE_BASE = 3000
     CMD_OPTION_BASE = 4000
@@ -4775,6 +4863,7 @@ class WindowsTrayIcon:
         on_open_opencode=None,
         on_apply_options=None,
         on_open_goose=None,
+        on_open_swampnet=None,
     ) -> None:
         self.url = url
         self.icon_path = icon_path
@@ -4788,6 +4877,7 @@ class WindowsTrayIcon:
         self.on_open_opencode = on_open_opencode
         self.on_apply_options = on_apply_options
         self.on_open_goose = on_open_goose
+        self.on_open_swampnet = on_open_swampnet
         self._launch_commands: dict[int, str] = {}
         self._service_commands: dict[int, tuple] = {}
         self._option_commands: dict[int, tuple] = {}
@@ -5021,6 +5111,9 @@ class WindowsTrayIcon:
         if command == self.CMD_GOOSE and self.on_open_goose is not None:
             threading.Thread(target=self.on_open_goose, name="launchpad-goose", daemon=True).start()
             return True
+        if command == self.CMD_SWAMPNET and self.on_open_swampnet is not None:
+            threading.Thread(target=self.on_open_swampnet, name="launchpad-swampnet", daemon=True).start()
+            return True
         if command in self._launch_commands and self.on_launch is not None:
             profile_id = self._launch_commands[command]
             threading.Thread(
@@ -5183,12 +5276,14 @@ class WindowsTrayIcon:
                 user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
                 user32.AppendMenuW(menu, self.MF_POPUP, services_menu, "Connected services")
 
-            if self.on_open_opencode is not None or self.on_open_goose is not None:
+            if any((self.on_open_opencode, self.on_open_goose, self.on_open_swampnet)):
                 user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             if self.on_open_opencode is not None:
                 user32.AppendMenuW(menu, self.MF_STRING, self.CMD_OPENCODE, "Open OpenCode")
             if self.on_open_goose is not None:
                 user32.AppendMenuW(menu, self.MF_STRING, self.CMD_GOOSE, "Open Goose")
+            if self.on_open_swampnet is not None:
+                user32.AppendMenuW(menu, self.MF_STRING, self.CMD_SWAMPNET, "Open Swampnet")
             user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, self.MF_STRING, self.CMD_QUIT, "Quit")
             point = wintypes.POINT()
@@ -5568,6 +5663,17 @@ def build_tray_handlers(
                 LOGGER.exception("Unable to open Goose")
                 emit("Goose failed", _format_tray_error(error), error=True)
 
+    open_swampnet = None
+    if resolve_swampnet_app(config.get("_swampnet")):
+
+        def open_swampnet() -> None:
+            LOGGER.info("Opening Swampnet from Windows tray")
+            try:
+                open_swampnet_app(config.get("_swampnet"), open_path)
+            except Exception as error:
+                LOGGER.exception("Unable to open Swampnet")
+                emit("Swampnet failed", _format_tray_error(error), error=True)
+
     return {
         "stop": stop_from_tray,
         "restart": restart_from_tray,
@@ -5577,6 +5683,7 @@ def build_tray_handlers(
         "service": service_action_from_tray,
         "open_opencode": open_opencode,
         "open_goose": open_goose,
+        "open_swampnet": open_swampnet,
     }
 
 
@@ -5684,6 +5791,7 @@ def run() -> None:
             on_open_opencode=tray_handlers["open_opencode"],
             on_apply_options=tray_handlers["apply_options"],
             on_open_goose=tray_handlers["open_goose"],
+            on_open_swampnet=tray_handlers["open_swampnet"],
         )
         tray.start()
     PID_PATH.write_text(str(os.getpid()), encoding="ascii")

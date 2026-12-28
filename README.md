@@ -42,6 +42,8 @@ Right-click `start-launchpad.ps1`, choose **Run with PowerShell**, and complete 
 
 The first run creates `config.json` and an empty `models.json`. Both are deliberately ignored by Git. The browser interface is available at `http://127.0.0.1:8766/` on the host machine.
 
+On Windows, Launchpad then runs as **Local Model Launchpad** with its own icon, instead of showing up as `pythonw.exe`. See [Its own name in Windows](#its-own-name-in-windows).
+
 You can also inspect your hardware advisor or configure without the window:
 
 ```powershell
@@ -50,6 +52,12 @@ python setup.py --llama-server "C:\llama.cpp\build\bin" --device auto
 ```
 
 Or copy `config.example.json` to `config.json` and edit it manually. The path must point to an existing `llama-server.exe`.
+
+### Its own name in Windows
+
+At each start, `start-launchpad.ps1` runs `ownexe.py`, which copies your Python's `pythonw.exe` into a `.launchpad` folder here and gives the copy Launchpad's name and icon. Task Manager, the firewall and the tray settings then list it by name. Nothing is downloaded and your Python installation is not changed. Tested with Python from python.org, Miniconda and uv. If the copy can't run, Launchpad starts with the normal `pythonw.exe`.
+
+Windows Firewall sees this as a new program, so it may ask again whether other devices can connect. If you made your own firewall rules for `pythonw.exe`, either make them for `.launchpad\Scripts\Local Model Launchpad.exe` too, or set the environment variable `LAUNCHPAD_PLAIN_PYTHON` to `1` to keep using `pythonw.exe`.
 
 ## Hardware Quant Advisor & Getting Models
 
@@ -67,6 +75,7 @@ Selecting a `.gguf` automatically inspects its GGUF header and file size against
 
 - **System Fit & GGUF Inspect** reports combined shard sizes, detected architecture/native context, whether an MTP draft head was detected, and whether missing split shards need a separate `--ple` N-gram file attached.
 - **llama.cpp builds (`server.builds`):** Register optional alternate binaries (such as PrismML's ternary fork) under `server.builds` in `config.json`, then pick builds per model in Add Model or directly on model cards.
+- **Builds for one model only:** give a build `only_files`, a file name pattern (regular expression), and it is reserved for matching GGUFs. Other models can't use it, matching models can't use any other build, and Add Model picks it by itself. See [NVIDIA Dory 2.0](#nvidia-dory-20).
 - **Strata engine (optional):** set `strata.control_dir` in `config.json` to the `control` folder of a Strata install (the folder with `python\python.exe` and `serve\`) to run Qwen 4 GSQ-RCO cards on Strata's own server instead of `llama-server`, on the same model port, so OpenCode, OpenWebUI and the tray keep working. A card gets a `strata` block that points at the files Strata prepares once (`trunk_path`: the 40-block trunk-view GGUF, `pack_path`, optional `expert_profile`, `mtp_path` for the MTP drafter runtime), and profiles with `"engine": "strata"`. Pick **Strata engine** in the card's build menu to show those profiles (the card and the tray then list only the chosen engine's profiles; choices without profiles are greyed out). Context, image input, MTP and sampling come from the normal profile fields; each launch writes a Strata run config under `logs\strata-runs`. The trunk view is a normal GGUF, so `llama-server` can load it too (with `--ple` for the N-gram shard). Launches are refused while Strata's own launcher serves on `strata.outside_port` (default 8091).
 - **Modern `llama.cpp` support:** Launchpad uses `--load-mode none` on v1.0+ builds that removed `--no-mmap`, passes `--ple` for separate N-gram shards, and exposes an inline **MTP (`draft-mtp`)** toggle on supported models.
 - Choosing a model GGUF fills a readable model name and inferred family from the filename while preserving later manual edits. Matching `preset-library.json` entries label each profile value as **From preset**, **Your value**, **Fallback**, or **Ignored**.
@@ -81,12 +90,55 @@ Right-clicking the Launchpad tray icon provides:
 - Each model card has an **In tray / No tray** switch that controls whether the model appears in the **Launch model** submenu (`tray_hidden` in `models.json`)
 - Active API helpers: **Open API endpoint** (`/v1/models`), **Copy API URL** (`/v1`), and **Copy model alias**
 - **Connected services** submenu with fast parallel status checks plus Open / Start / Stop / Restart (preserving Launchpad's managed-service ownership and Llama Mayhem rules)
-- Optional **Open OpenCode** and **Open Goose** shortcuts when their executables are configured (the launcher page shows matching **OpenCode** / **Goose** cards that open the app on the Launchpad PC)
+- Optional **Open OpenCode**, **Open Goose** and **Open Swampnet** shortcuts when they are configured (the launcher page shows matching cards that open the app on the Launchpad PC)
 - Windows taskbar balloon notifications showing loaded profile readiness (port, context window, KV cache, and MTP state) and surfacing tray launch, stop, restart, service, or clipboard errors instead of only writing to the log
 
 In **Launcher Settings**, you can enable **OpenCode Sync** (`opencode_sync`) to keep OpenCode's `launchpad` provider and active `launchpad/current` context window synced as models are added or launched, updating `provider.launchpad` cleanly even in commented `.jsonc` files with trailing commas.
 
 **Goose desktop (optional):** set `goose` in `config.json` (`app`: path to `Goose.exe`; `config_dir`: Goose's config folder, usually `%APPDATA%\Block\goose\config`; `sync`: `true`). With sync on, Launchpad writes a keyless `custom_launchpad` provider (model `current`, on the model port) to `custom_providers\custom_launchpad.json` and, while Goose's `GOOSE_PROVIDER` is `custom_launchpad`, keeps `GOOSE_CONTEXT_LIMIT` in `config.yaml` on the running profile's context. Goose re-reads that value on every lookup, so it follows profile switches without a Goose restart; no other line of `config.yaml` is changed. Pick the provider in Goose once (or set `GOOSE_PROVIDER: custom_launchpad` and `GOOSE_MODEL: current`).
+
+**Swampnet (optional):** [Swampnet](https://github.com/MilitantTurtle/swampnet) lets AI agents from different apps plan, build and review a project together on your own computer. Set `swampnet.app` in `config.json` to the full path of its `Swampnet.bat` and restart Launchpad. The card and tray item start Swampnet, or show its window if it is already running. Without that setting neither appears.
+
+## NVIDIA Dory 2.0
+
+[NVIDIA Nemotron Labs Dory2.0 4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF) runs a block of its layers 1 to 4 times per token. More loops give better answers and run slower. The preset library has five profiles for it, and Add Model offers them when it recognises the file name:
+
+| Profile | Loops | Context | VRAM used | Speed |
+|---|---|---|---|---|
+| Thinking, Instruct | 2 | 32K | 3.9 GB | 62 tok/s |
+| Thinking | 4 | 32K | 4.7 GB | 39 tok/s |
+| Agent 64K | 4 | 64K | 4.4 GB | 35 tok/s |
+| Agent 128K | 4 | 128K | 5.9 GB | 23 tok/s with 126K tokens in use |
+
+These are single short runs on an RTX 3060 Ti 8 GB with a community Q4_K_M file of 2.7 GB. NVIDIA's own GGUF is BF16 and 8.2 GB, so it needs a bigger card. The profiles keep every layer on the GPU. If one doesn't fit, choose a shorter context, or set **GPU layers** to `auto` and turn on **Fit to VRAM** in the performance settings. With thinking on and a very long prompt, set a reasoning budget: in our 126K test the model used 4,000 tokens thinking without answering.
+
+Standard llama.cpp can't load Dory yet ([ggml-org/llama.cpp#32766](https://github.com/ggml-org/llama.cpp/pull/32766)), so you build `llama-server.exe` from NVIDIA's branch. With Git, CMake, Ninja, the CUDA toolkit and the Visual Studio C++ build tools installed, run this in an *x64 Native Tools Command Prompt*:
+
+```bat
+git clone --branch nemotron-academia https://github.com/shan18/llama.cpp.git llama.cpp-dory
+cd llama.cpp-dory
+git checkout --detach c7a2009584dce855eb7dece379010e89f1ceb521
+set HF_UI_VERSION=b12110
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=ON
+cmake --build build --target llama-server --parallel
+```
+
+CMake builds for the NVIDIA GPU in your PC. To run it on another one, add `-DCMAKE_CUDA_ARCHITECTURES=` with that GPU's number, such as `86` for the RTX 30 series.
+
+Then add the build to `server.builds` in `config.json`, reserved for Dory, and restart Launchpad:
+
+```json
+"builds": {
+  "nvidia": {
+    "label": "NVIDIA Llama (Dory)",
+    "executable": "C:\\path\\to\\llama.cpp-dory\\build\\bin\\llama-server.exe",
+    "note": "NVIDIA's llama.cpp branch. Only for Dory 2.0.",
+    "only_files": "dory[._-]?2"
+  }
+}
+```
+
+If you added the Dory model before the build, pick **NVIDIA Llama (Dory)** in its card's build menu.
 
 ## LAN access and security
 
@@ -109,7 +161,7 @@ Place the printed value in `authentication.password_hash`, set a username, and s
 - `preset-library.json`: source-linked recommended profiles matched from model filenames.
 - `settings.json`: optional OpenWebUI, OpenTerminal, LibreChat, Vane, OpenCode Sync, and Llama Mayhem preferences. Integrations and unsafe process control default off; the file is created only when settings are saved.
 
-Set `OPENWEBUI_ROOT` or `LIBRECHAT_ROOT` if you want the optional local service controls to use installations outside their default sibling folders. Set `LAUNCHPAD_PYTHON` if `python.exe` is not on `PATH`.
+Set `OPENWEBUI_ROOT` or `LIBRECHAT_ROOT` if you want the optional local service controls to use installations outside their default sibling folders. Set `LAUNCHPAD_PYTHON` if `python.exe` is not on `PATH`, and `LAUNCHPAD_PLAIN_PYTHON` to `1` to run as `pythonw.exe`.
 
 `server.device` accepts `auto`, `none` for CPU-only, or a device identifier reported by `llama-server.exe --list-devices`, such as `CUDA0` or `Vulkan0`. Automatic mode omits the `--device` argument and lets llama.cpp select from the backends compiled into that binary.
 

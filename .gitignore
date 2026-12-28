@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+.launchpad/
 .coverage
 htmlcov/
 .env

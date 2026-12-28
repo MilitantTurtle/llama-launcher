@@ -175,7 +175,7 @@ def quant_recommendation_report(executable: Path | None = None) -> dict:
                 if ram_gib >= 24
                 else "Compact 12B tight fit: Gemma 4 12B QAT at Q4_0"
             ),
-            "Experimental 27B full-GPU: Ternary Bonsai 2 27B PTQ1_0 (requires PrismML fork)",
+            "Experimental 27B full-GPU: Ternary Bonsai 2.5 27B PTQ1_0 (requires PrismML fork)",
         ]
     elif vram_gib >= 3.5:
         tier = "Entry GPU (4-6 GiB VRAM)"
@@ -323,16 +323,22 @@ def save_setup(
         opencode_config_path=opencode_config_path,
         opencode_app_path=opencode_app_path,
     )
-    # Settings the wizard does not ask about (the optional Strata engine and Goose) survive running it again.
+    # Settings the wizard does not ask about (Strata, Goose, Swampnet, other llama.cpp builds) survive running it again.
     if CONFIG_PATH.is_file():
         try:
             previous = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             previous = None
         if isinstance(previous, dict):
-            for key in ("strata", "goose"):
+            for key in ("strata", "goose", "swampnet"):
                 if isinstance(previous.get(key), dict):
                     config[key] = previous[key]
+            previous_server = previous.get("server")
+            previous_builds = previous_server.get("builds") if isinstance(previous_server, dict) else None
+            if isinstance(previous_builds, dict):
+                for build_id, build in previous_builds.items():
+                    if build_id != "prismml":  # the wizard has its own field for PrismML
+                        config["server"]["builds"].setdefault(build_id, build)
     write_json_atomic(CONFIG_PATH, config)
     if not MODELS_PATH.exists():
         write_json_atomic(MODELS_PATH, {"version": 1, "models": []})

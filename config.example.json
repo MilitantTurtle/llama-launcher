@@ -27,6 +27,9 @@
     "config_dir": "",
     "app": ""
   },
+  "swampnet": {
+    "app": ""
+  },
   "server": {
     "executable": "C:\\path\\to\\llama-server.exe",
     "builds": {},

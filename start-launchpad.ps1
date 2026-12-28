@@ -26,6 +26,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $AppDirectory 'config.json'))) {
 $Pythonw = Join-Path $Python.DirectoryName 'pythonw.exe'
 $AppScript = Join-Path $AppDirectory 'app.py'
 $AppArgument = '"{0}"' -f $AppScript
+
+# Launchpad's own .exe (made by ownexe.py), so Windows shows its name and icon. It is refreshed and tried at each start.
+# If it can't run, or LAUNCHPAD_PLAIN_PYTHON is set, the shared pythonw.exe is used.
+if (-not $env:LAUNCHPAD_PLAIN_PYTHON) {
+    $OwnExe = Join-Path $AppDirectory '.launchpad\Scripts\Local Model Launchpad.exe'
+    try {
+        & $Python.FullName (Join-Path $AppDirectory 'ownexe.py') | Out-Null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OwnExe)) { $Pythonw = $OwnExe }
+    } catch { }
+}
+
 if (Test-Path -LiteralPath $Pythonw) {
     Start-Process -FilePath $Pythonw -ArgumentList $AppArgument -WorkingDirectory $AppDirectory
 } else {

@@ -18,6 +18,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile Python sources
-        run: python -m py_compile app.py setup.py
+        run: python -m py_compile app.py setup.py ownexe.py
       - name: Run tests
         run: python -m unittest discover -s tests -v

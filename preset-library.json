@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-19",
+  "updated_at": "2026-12-28",
   "policy": {
     "provenance": "creator-model-card-or-creator-reference-inference-only",
     "context_is_separate": true,
@@ -1200,6 +1200,34 @@
       ]
     },
     {
+      "id": "ternary-bonsai-2-5-27b",
+      "name": "Ternary Bonsai 2.5 27B (Qwen 3.8 27B)",
+      "patterns": [
+        "ternary[._-]?bonsai[._-]?2[._-]?5[._-]?27b"
+      ],
+      "source": {
+        "publisher": "PrismML",
+        "url": "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        "checked_at": "2026-12-27"
+      },
+      "profiles": [
+        {
+          "name": "Thinking",
+          "mode": "Thinking / General and Coding",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16384}
+        },
+        {
+          "name": "Instruct",
+          "mode": "Instruct / Non-Thinking",
+          "reasoning": "off",
+          "sampling": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16384}
+        }
+      ]
+    },
+    {
       "id": "ternary-bonsai-2-27b",
       "name": "Ternary Bonsai 2 27B (Qwen 3.8 27B)",
       "patterns": ["ternary[._-]?bonsai[._-]?2[._-]?27b"],
@@ -1334,6 +1362,71 @@
           "sampling": {"temperature": 1.0, "top_p": 0.95}
         }
       ]
+    },
+    {
+      "id": "nemotron-labs-dory2-4b",
+      "name": "NVIDIA Nemotron Labs Dory2.0 4B",
+      "patterns": [
+        "dory[._-]?2(?:[._-]?0)?[._-]?4b"
+      ],
+      "source": {
+        "publisher": "NVIDIA",
+        "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+        "checked_at": "2026-12-27"
+      },
+      "profiles": [
+        {
+          "name": "Thinking (2 loops)",
+          "mode": "Thinking / General and Coding · 2 loops",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16000},
+          "context": 32768,
+          "performance": {"gpu_layers": 999, "fit": "off", "fit_target": 1024, "flash_attention": "on", "cache_type_k": "f16", "cache_type_v": "f16", "parallel": 1, "batch_size": 512, "ubatch_size": 512},
+          "extra_args": ["--no-context-shift", "--override-kv", "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:per_loop"]
+        },
+        {
+          "name": "Thinking (4 loops)",
+          "mode": "Thinking / Harder tasks · 4 loops",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16000},
+          "context": 32768,
+          "performance": {"gpu_layers": 999, "fit": "off", "fit_target": 1024, "flash_attention": "on", "cache_type_k": "f16", "cache_type_v": "f16", "parallel": 1, "batch_size": 512, "ubatch_size": 512},
+          "extra_args": ["--no-context-shift", "--override-kv", "dory2.num_loops=int:4,dory2.recurrent_kv_cache_mode=str:per_loop"]
+        },
+        {
+          "name": "Instruct (2 loops)",
+          "mode": "Instruct / Non-Thinking · 2 loops",
+          "reasoning": "off",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16000},
+          "context": 32768,
+          "performance": {"gpu_layers": 999, "fit": "off", "fit_target": 1024, "flash_attention": "on", "cache_type_k": "f16", "cache_type_v": "f16", "parallel": 1, "batch_size": 512, "ubatch_size": 512},
+          "extra_args": ["--no-context-shift", "--override-kv", "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:per_loop"]
+        },
+        {
+          "name": "Agent 64K (4 loops)",
+          "mode": "Agent / Coding tools · 64K, 4 loops, last-loop KV",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16000},
+          "context": 65536,
+          "performance": {"gpu_layers": 999, "fit": "off", "fit_target": 1024, "flash_attention": "on", "cache_type_k": "f16", "cache_type_v": "f16", "parallel": 1, "batch_size": 512, "ubatch_size": 512},
+          "extra_args": ["--no-context-shift", "--override-kv", "dory2.num_loops=int:4,dory2.recurrent_kv_cache_mode=str:last_loop"]
+        },
+        {
+          "name": "Agent 128K (4 loops)",
+          "mode": "Agent / Coding tools · 128K, 4 loops, last-loop KV",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0},
+          "generation": {"n_predict": 16000},
+          "context": 131072,
+          "performance": {"gpu_layers": 999, "fit": "off", "fit_target": 1024, "flash_attention": "on", "cache_type_k": "f16", "cache_type_v": "f16", "parallel": 1, "batch_size": 512, "ubatch_size": 512},
+          "extra_args": ["--no-context-shift", "--override-kv", "dory2.num_loops=int:4,dory2.recurrent_kv_cache_mode=str:last_loop"]
+        }
+      ],
+      "settings_note": "Needs NVIDIA's llama.cpp branch until Dory support is in a llama.cpp release (see the README). From NVIDIA's model card: sampling, 2 loops to start and 4 for agents, 32K context, f16 KV, batch 512. Not from NVIDIA: the 64K and 128K Agent contexts. All layers stay on the GPU: measured with a 2.7 GB Q4_K_M file on an 8 GB card, 32K took 3.9 GB (2 loops) or 4.7 GB (4 loops), Agent 64K 4.4 GB and Agent 128K 5.9 GB."
     }
   ]
 }
