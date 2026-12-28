@@ -1427,6 +1427,50 @@
         }
       ],
       "settings_note": "Needs NVIDIA's llama.cpp branch until Dory support is in a llama.cpp release (see the README). From NVIDIA's model card: sampling, 2 loops to start and 4 for agents, 32K context, f16 KV, batch 512. Not from NVIDIA: the 64K and 128K Agent contexts. All layers stay on the GPU: measured with a 2.7 GB Q4_K_M file on an 8 GB card, 32K took 3.9 GB (2 loops) or 4.7 GB (4 loops), Agent 64K 4.4 GB and Agent 128K 5.9 GB."
+    },
+    {
+      "id": "muse-glimmer-1-5-30b",
+      "name": "Meta Muse Glimmer 1.5 30B",
+      "patterns": [
+        "muse[._-]?glimmer[._-]?1[._-]?5(?:[._-]?30b)?",
+        "glimmer[._-]?1[._-]?5[._-]?30b"
+      ],
+      "source": {
+        "publisher": "Meta Superintelligence Labs",
+        "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        "checked_at": "2026-12-28"
+      },
+      "profiles": [
+        {
+          "name": "Medium Effort",
+          "mode": "Thinking / Balanced Speed and Quality (medium effort)",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "extra_args": ["--chat-template-kwargs", "{\"reasoning_effort\": \"medium\"}"]
+        },
+        {
+          "name": "High Effort",
+          "mode": "Thinking / Coding and Agentic Tasks (high effort)",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "extra_args": ["--chat-template-kwargs", "{\"reasoning_effort\": \"high\"}"]
+        },
+        {
+          "name": "Extra High Effort",
+          "mode": "Thinking / Deep Problem Solving (xhigh default)",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "extra_args": ["--chat-template-kwargs", "{\"reasoning_effort\": \"xhigh\"}"]
+        },
+        {
+          "name": "Low Effort",
+          "mode": "Thinking / Fast Responses (low effort)",
+          "reasoning": "on",
+          "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0},
+          "extra_args": ["--chat-template-kwargs", "{\"reasoning_effort\": \"low\"}"]
+        }
+      ],
+      "settings_note": "From Meta's model card: temperature 1.0, top_p 0.95, top_k 64, and reasoning_effort low/medium/high/xhigh (template default is xhigh; medium is faster for everyday coding). Unspecified fields (min_p 0, presence 0, repeat 1.0) are set neutral. Dense 30B: best on 12-16 GB+ VRAM (with optional DFlash-2 draft model on 16-24 GB+ or --spec-type ngram-mod on 12 GB)."
     }
   ]
 }

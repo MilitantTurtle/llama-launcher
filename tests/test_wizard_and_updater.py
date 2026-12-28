@@ -375,6 +375,40 @@ class GitHubUpdaterTests(unittest.TestCase):
             self.assertEqual(res["source"], "main")
             self.assertEqual(res["latest"], "abcdef1")
 
+    def test_muse_glimmer_1_5_preset_matches_and_applies_creator_settings(self) -> None:
+        lib = app.ModelCardPresetLibrary(app.APP_DIR / "preset-library.json")
+        for sample in (
+            r"C:\models\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            r"C:\models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+            r"C:\models\Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf",
+            r"C:\models\Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        ):
+            matched = lib.match(sample)
+            self.assertIsNotNone(matched, sample)
+            self.assertEqual(matched["id"], "muse-glimmer-1-5-30b")
+        self.assertIsNone(lib.match(r"C:\models\Muse-Glimmer-1.0-30B-Q4_K.gguf"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf = root / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+            gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 64)
+            models_path = root / "models.json"
+            models_path.write_text(json.dumps({"version": 1, "models": []}), encoding="utf-8")
+            registry = app.ModelRegistry(models_path, lib)
+            created = registry.add_model({
+                "name": "Meta Muse Glimmer 1.5 30B",
+                "family": "Muse Glimmer",
+                "model_path": str(gguf),
+                "preset_id": "muse-glimmer-1-5-30b",
+            })
+            self.assertEqual(created["recommended"]["temperature"], 1.0)
+            self.assertEqual(created["recommended"]["top_p"], 0.95)
+            self.assertEqual(created["recommended"]["top_k"], 64)
+            profiles = registry.data["models"][0]["profiles"]
+            self.assertEqual([p["name"] for p in profiles], ["Medium Effort", "High Effort", "Extra High Effort", "Low Effort"])
+            self.assertIn("--chat-template-kwargs", profiles[0]["extra_args"])
+            self.assertIn("medium", profiles[0]["extra_args"][1])
+
 
 if __name__ == "__main__":
     unittest.main()

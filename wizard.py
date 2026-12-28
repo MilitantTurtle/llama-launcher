@@ -24,6 +24,7 @@ RECOMMENDED_LINKS = {
     "qwen4_gsq_rco": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
     "qwen4_unsloth": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
     "bonsai_2_5": "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+    "muse_glimmer_1_5": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
     "gemma4_26b_a4b": "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF",
     "ornith_1_5_9b": "https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF",
 }
@@ -161,6 +162,17 @@ def recommend_hardware_picks(
                 "notes": "3B active params; enable MTP when VRAM headroom allows. Use SSD for GSQ-RCO n-gram table.",
             },
             {
+                "use_case": "Dense 30B agentic coder (Full GPU + optional DFlash-2)",
+                "model": "Meta Muse Glimmer 1.5 30B",
+                "quant": "INT4 Q4_K (~17.4 GB) + optional DFlash-2 draft (~1.9 GB)",
+                "engine": "llama.cpp or Strata",
+                "disk_gb": 19.5,
+                "expected_speed": "Estimated ~35–55 tok/s plain; ~100–140+ tok/s with DFlash-2 draft on code",
+                "evidence": "estimated",
+                "url": RECOMMENDED_LINKS["muse_glimmer_1_5"],
+                "notes": "Fits completely in 24 GB VRAM with long context and no SSD n-gram table; set reasoning effort to medium for faster coding.",
+            },
+            {
                 "use_case": "Dense 27B all-rounder (Full GPU)",
                 "model": "Qwen 3.8 27B",
                 "quant": "Q4_K_M or IQ4_XS (~16–18 GB)",
@@ -196,6 +208,17 @@ def recommend_hardware_picks(
                     "evidence": "measured",
                     "url": RECOMMENDED_LINKS["qwen4_gsq_rco"],
                     "notes": "Needs ~57 GB SSD (~75 GB with Strata prepared files). On llama.cpp use batch/ubatch 2048, MTP off.",
+                },
+                {
+                    "use_case": "Dense 30B coder (12–16 GB full-GPU fit)",
+                    "model": "Meta Muse Glimmer 1.5 30B",
+                    "quant": "IQ3_XXS (~11 GB on 12 GB) or IQ3_S (~13 GB on 16 GB)",
+                    "engine": "llama.cpp or Strata (16 GB+ for DFlash-2 draft)",
+                    "disk_gb": 13.0,
+                    "expected_speed": "Estimated ~20–35 tok/s plain; faster with ngram-mod (12 GB) or DFlash-2 (16 GB)",
+                    "evidence": "estimated",
+                    "url": RECOMMENDED_LINKS["muse_glimmer_1_5"],
+                    "notes": "No 41 GB n-gram table needed. Avoid DFlash-2 draft on 12 GB cards (spills to RAM); use --spec-type ngram-mod instead.",
                 },
                 {
                     "use_case": "Lighter MoE alternative (less disk)",
