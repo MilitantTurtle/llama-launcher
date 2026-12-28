@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Launchpad Settings</title>
   <link rel="icon" href="/favicon-launchpad.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=20261215-advisor">
+  <link rel="stylesheet" href="/styles.css?v=20261228-wizard">
 </head>
 <body>
   <div class="ambient ambient-one"></div>
@@ -145,6 +145,24 @@
         </div>
       </section>
 
+      <section class="settings-page-card">
+        <div class="settings-card-icon">GH</div>
+        <div class="settings-card-copy">
+          <span class="section-label">UPDATES</span>
+          <h2>GitHub Updates</h2>
+          <p>Check <code>MilitantTurtle/llama-launcher</code> on GitHub for newer releases or commits. Nothing connects to the internet until you click Check.</p>
+          <div class="update-status-box">
+            <div><strong id="update-current-version">Checking local version…</strong></div>
+            <small class="settings-hint" id="update-status-message">Click Check for updates to query GitHub.</small>
+            <div class="update-actions-row">
+              <button class="button secondary" id="update-check-button" type="button">Check for updates</button>
+              <button class="button hidden" id="update-install-button" type="button">Install update</button>
+              <a class="inline-link" id="update-github-link" href="https://github.com/MilitantTurtle/llama-launcher" target="_blank" rel="noopener noreferrer">Open on GitHub &#8599;</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="settings-save-bar">
         <div>
           <span class="section-label">PERSISTENCE</span>
@@ -159,6 +177,6 @@
     </form>
   </main>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/settings.js?v=20261215-opencode" defer></script>
+  <script src="/settings.js?v=20261228-updater" defer></script>
 </body>
 </html>

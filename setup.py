@@ -10,20 +10,18 @@ import secrets
 import subprocess
 import sys
 
+import wizard as setup_wizard
+
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 SETTINGS_PATH = APP_DIR / "settings.json"
 MODELS_PATH = APP_DIR / "models.json"
+PRESET_LIBRARY_PATH = APP_DIR / "preset-library.json"
 AUTOMATIC_DEVICE = "auto"
 CPU_DEVICE = "none"
 
-RECOMMENDED_LINKS = {
-    "llama_cpp_releases": "https://github.com/ggml-org/llama.cpp/releases",
-    "prismml_fork": "https://huggingface.co/prism-ml",
-    "hf_trending_gguf": "https://huggingface.co/models?library=gguf&pipeline_tag=text-generation&sort=trending",
-    "qwen4_gsq_rco": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-}
+RECOMMENDED_LINKS = setup_wizard.RECOMMENDED_LINKS
 
 
 def hash_password(password: str, *, salt: bytes | None = None) -> str:
@@ -137,9 +135,11 @@ def detect_nvidia_vram_mib() -> tuple[int | None, list[str]]:
     return (total if total > 0 else None), names
 
 
-def quant_recommendation_report(executable: Path | None = None) -> dict:
+def quant_recommendation_report(executable: Path | None = None, *, target_dir: Path | None = None) -> dict:
+    """Single-source hardware & model recommendation report (shared with app.py via wizard.py)."""
     ram_mib = detect_system_memory_mib()
     vram_mib, gpu_names = detect_nvidia_vram_mib()
+    has_nvidia = bool(vram_mib is not None and gpu_names)
     devices = detect_devices(executable) if executable and executable.is_file() else []
     if vram_mib is None and devices:
         parsed_vram = 0
@@ -149,53 +149,36 @@ def quant_recommendation_report(executable: Path | None = None) -> dict:
                 mib = int(m.group(1))
                 parsed_vram += mib
                 gpu_names.append(f"{dev_id}: {desc.split('(')[0].strip()} ({mib / 1024:.1f} GiB)")
+            if "cuda" in dev_id.casefold() or "nvidia" in desc.casefold():
+                has_nvidia = True
         if parsed_vram > 0:
             vram_mib = parsed_vram
 
-    vram_gib = (vram_mib or 0) / 1024.0
-    ram_gib = (ram_mib or 0) / 1024.0
-    if vram_gib >= 20:
-        tier = "High VRAM (20+ GiB)"
-        picks = [
-            "Dense 27B at Q4_K_M / IQ4_XS (full GPU)",
-            "MoE 35B-A3B at UD-Q4_K_XL / Q4_K_M with 64K+ context",
-        ]
-    elif vram_gib >= 11:
-        tier = "Mid-High VRAM (11-19 GiB)"
-        picks = [
-            "Dense 9B-14B at Q6_K or Q4_K_M (full GPU)",
-            "MoE 35B-A3B at UD-Q4_K_XL or IQ3_XXS (MoE offload with batch/ubatch 2048)",
-        ]
-    elif vram_gib >= 6.5:
-        tier = "8 GB VRAM class" + (" + 24+ GB RAM" if ram_gib >= 24 else "")
-        picks = [
-            "Full GPU (fastest): Dense 4B-9B at Q4_K_M / UD-Q4_K_XL",
-            (
-                "MoE RAM offload + SSD --ple: Qwen 4 35B-A3B GSQ-RCO (IQ3_XXS + ngram shard, batch/ubatch 2048)"
-                if ram_gib >= 24
-                else "Compact 12B tight fit: Gemma 4 12B QAT at Q4_0"
-            ),
-            "Experimental 27B full-GPU: Ternary Bonsai 2.5 27B PTQ1_0 (requires PrismML fork)",
-        ]
-    elif vram_gib >= 3.5:
-        tier = "Entry GPU (4-6 GiB VRAM)"
-        picks = [
-            "Dense 4B at Q4_K_M or IQ4_XS (full GPU)",
-            "Dense 1B-2B at Q8_0 / Q6_K for ultra-low-latency tool calling",
-        ]
-    else:
-        tier = "CPU / System RAM only"
-        picks = [
-            "Dense 1B-4B at Q4_K_M (--device none)",
-            "MoE 35B-A3B at IQ3_XXS only if 32+ GiB RAM is free",
-        ]
+    disk = setup_wizard.detect_disk_space(target_dir or APP_DIR)
+    unified = setup_wizard.recommend_hardware_picks(
+        vram_mib,
+        ram_mib,
+        has_nvidia=has_nvidia,
+        disk_free_gib=disk.get("free_gib"),
+    )
+    strata = setup_wizard.detect_strata_install()
+    recommended_picks = [
+        f"{pick['use_case']}: {pick['model']} — {pick['quant']} [{pick['evidence'].upper()}: {pick['expected_speed']}]"
+        for pick in unified["starter_picks"]
+    ]
     return {
-        "tier": tier,
+        "tier": unified["tier"],
         "vram_mib": vram_mib,
         "ram_mib": ram_mib,
         "gpus": gpu_names,
-        "recommended_picks": picks,
-        "links": RECOMMENDED_LINKS,
+        "has_nvidia": has_nvidia,
+        "disk": disk,
+        "disk_warning": unified["disk_warning"],
+        "primary_pick": unified["primary_pick"],
+        "starter_picks": unified["starter_picks"],
+        "recommended_picks": recommended_picks,
+        "strata": strata,
+        "links": dict(RECOMMENDED_LINKS),
     }
 
 
@@ -224,6 +207,7 @@ def build_config(
     device: str = AUTOMATIC_DEVICE,
     *,
     prismml_executable: Path | None = None,
+    strata_control_dir: Path | None = None,
     opencode_sync: bool = False,
     opencode_config_path: str = "",
     opencode_app_path: str = "",
@@ -253,7 +237,7 @@ def build_config(
         "config_path": opencode_config_path.strip(),
         "app": opencode_app_path.strip(),
     }
-    return {
+    config: dict = {
         "host": "0.0.0.0",
         "port": 8766,
         "allowed_networks": [
@@ -285,6 +269,12 @@ def build_config(
             "PYTHONUTF8": "1",
         },
     }
+    if strata_control_dir is not None:
+        config["strata"] = {
+            "control_dir": str(strata_control_dir),
+            "outside_port": 8091,
+        }
+    return config
 
 
 def write_json_atomic(path: Path, value: dict) -> None:
@@ -305,12 +295,14 @@ def save_setup(
     device: str = AUTOMATIC_DEVICE,
     *,
     prismml_location: str = "",
+    strata_control_dir: str = "",
     opencode_sync: bool = False,
     opencode_config_path: str = "",
     opencode_app_path: str = "",
 ) -> Path:
     executable = resolve_llama_server(server_location)
     prismml_executable = resolve_llama_server(prismml_location) if prismml_location.strip() else None
+    strata_control = setup_wizard.validate_strata_control_dir(strata_control_dir) if strata_control_dir.strip() else None
     if opencode_sync and not opencode_config_path.strip():
         raise ValueError("Enter an OpenCode config path or disable OpenCode sync")
     config = build_config(
@@ -319,11 +311,12 @@ def save_setup(
         password,
         device,
         prismml_executable=prismml_executable,
+        strata_control_dir=strata_control,
         opencode_sync=opencode_sync,
         opencode_config_path=opencode_config_path,
         opencode_app_path=opencode_app_path,
     )
-    # Settings the wizard does not ask about (Strata, Goose, Swampnet, other llama.cpp builds) survive running it again.
+    # Settings the wizard does not ask about (Strata if blank here, Goose, Swampnet, other llama.cpp builds) survive re-runs.
     if CONFIG_PATH.is_file():
         try:
             previous = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -331,6 +324,12 @@ def save_setup(
             previous = None
         if isinstance(previous, dict):
             for key in ("strata", "goose", "swampnet"):
+                if key == "strata" and strata_control is not None:
+                    # Keep any custom outside_port from the previous strata block.
+                    prev_strata = previous.get("strata")
+                    if isinstance(prev_strata, dict) and "outside_port" in prev_strata:
+                        config["strata"]["outside_port"] = prev_strata["outside_port"]
+                    continue
                 if isinstance(previous.get(key), dict):
                     config[key] = previous[key]
             previous_server = previous.get("server")
@@ -356,6 +355,23 @@ def save_setup(
     return executable
 
 
+def add_model_to_registry_file(
+    payload: dict,
+    *,
+    models_path: Path | None = None,
+    preset_library_path: Path | None = None,
+) -> dict:
+    """Safely validate, back up, and append a wizard-built model card to models.json."""
+    import app as launchpad_app
+
+    target_models = models_path or MODELS_PATH
+    if not target_models.exists():
+        write_json_atomic(target_models, {"version": 1, "models": []})
+    library = launchpad_app.ModelCardPresetLibrary(preset_library_path or PRESET_LIBRARY_PATH)
+    registry = launchpad_app.ModelRegistry(target_models, library)
+    return registry.add_model(payload)
+
+
 def graphical_setup() -> bool:
     try:
         import tkinter as tk
@@ -368,22 +384,46 @@ def graphical_setup() -> bool:
     root.title("Local Model Launchpad - Setup Wizard")
     root.resizable(False, False)
 
-    folder = tk.StringVar()
-    prismml_folder = tk.StringVar()
+    # Pre-load existing config values so re-running setup never blanks them out.
+    existing_cfg: dict = {}
+    if CONFIG_PATH.is_file():
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_cfg = loaded
+        except (OSError, json.JSONDecodeError):
+            existing_cfg = {}
+
+    existing_server = existing_cfg.get("server") if isinstance(existing_cfg.get("server"), dict) else {}
+    existing_builds = existing_server.get("builds") if isinstance(existing_server.get("builds"), dict) else {}
+    existing_strata = existing_cfg.get("strata") if isinstance(existing_cfg.get("strata"), dict) else {}
+    detected_strata = setup_wizard.detect_strata_install(str(existing_strata.get("control_dir") or ""))
+
+    folder = tk.StringVar(value=str(existing_server.get("executable") or ""))
+    prismml_folder = tk.StringVar(value=str((existing_builds.get("prismml") or {}).get("executable") or ""))
+    strata_folder = tk.StringVar(value=str(existing_strata.get("control_dir") or detected_strata.get("control_dir") or ""))
     automatic_label = "Automatic (recommended)"
     cpu_label = "CPU only (--device none)"
     device_choice = tk.StringVar(value=automatic_label)
     device_values = {automatic_label: AUTOMATIC_DEVICE, cpu_label: CPU_DEVICE}
 
     detected_oc_cfg, detected_oc_app = detect_opencode_defaults()
-    opencode_sync = tk.BooleanVar(value=False)
-    opencode_cfg = tk.StringVar(value=detected_oc_cfg)
-    opencode_app = tk.StringVar(value=detected_oc_app)
+    existing_oc = existing_cfg.get("opencode") if isinstance(existing_cfg.get("opencode"), dict) else {}
+    opencode_sync = tk.BooleanVar(value=bool(existing_oc.get("sync", False)))
+    opencode_cfg = tk.StringVar(value=str(existing_oc.get("config_path") or detected_oc_cfg))
+    opencode_app = tk.StringVar(value=str(existing_oc.get("app") or detected_oc_app))
 
     username = tk.StringVar()
     password = tk.StringVar()
-    status = tk.StringVar(value="Step 1: Point Launchpad at your llama.cpp folder (or download it from the link above).")
+    status = tk.StringVar(value="Step 1: Point Launchpad at your llama.cpp folder (and optional Strata folder).")
     completed = {"value": False}
+
+    # First-model wizard state (Tab 3)
+    model_source_var = tk.StringVar(value="")
+    strata_data_var = tk.StringVar(value=str(detected_strata.get("data_dir") or ""))
+    model_engine_var = tk.StringVar(value="strata" if detected_strata.get("available") else "llama.cpp")
+    discovered_state: dict = {"data": None, "strata_models": []}
+    profile_check_vars: dict[str, tk.BooleanVar] = {}
 
     outer = ttk.Frame(root, padding=16)
     outer.grid(sticky="nsew")
@@ -392,10 +432,12 @@ def graphical_setup() -> bool:
 
     tab_runtime = ttk.Frame(notebook, padding=14)
     tab_advisor = ttk.Frame(notebook, padding=14)
+    tab_model = ttk.Frame(notebook, padding=14)
     tab_integrations = ttk.Frame(notebook, padding=14)
     notebook.add(tab_runtime, text="1. Runtime & GPUs")
-    notebook.add(tab_advisor, text="2. Quant & Model Guide")
-    notebook.add(tab_integrations, text="3. OpenCode & Security")
+    notebook.add(tab_advisor, text="2. Recommended Model")
+    notebook.add(tab_model, text="3. Add / Import Model")
+    notebook.add(tab_integrations, text="4. OpenCode & Security")
 
     def open_url(url: str) -> None:
         webbrowser.open(url)
@@ -407,7 +449,7 @@ def graphical_setup() -> bool:
     ttk.Label(
         dl_bar,
         text="Need llama.cpp? Download win-cuda-12.4-x64 + cudart (NVIDIA) or win-vulkan-x64 (AMD/Intel):",
-        wraplength=430,
+        wraplength=440,
         justify="left",
     ).grid(row=0, column=0, sticky="w")
     ttk.Button(
@@ -456,17 +498,25 @@ def graphical_setup() -> bool:
     ttk.Label(tab_runtime, text="Compute device").grid(row=3, column=0, columnspan=3, sticky="w")
     device_box = ttk.Combobox(tab_runtime, textvariable=device_choice, state="readonly", width=78)
     device_box.configure(values=list(device_values))
-    device_box.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 14))
+    device_box.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 12))
 
-    ttk.Separator(tab_runtime).grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+    ttk.Separator(tab_runtime).grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+    strata_row = ttk.Frame(tab_runtime)
+    strata_row.grid(row=6, column=0, columnspan=3, sticky="ew")
+    ttk.Label(strata_row, text="Optional Strata engine control folder (3-4x faster Qwen 4 on NVIDIA GPUs, MIT)").pack(side="left")
+    ttk.Button(strata_row, text="Get Strata", command=lambda: open_url(RECOMMENDED_LINKS["strata_releases"])).pack(side="right")
+    ttk.Entry(tab_runtime, textvariable=strata_folder, width=60).grid(row=7, column=0, padx=(0, 8), pady=(4, 8), sticky="ew")
+    ttk.Button(tab_runtime, text="Browse...", command=lambda: browse_runtime(strata_folder, "Choose Strata's control folder (contains python and serve)")).grid(row=7, column=1, pady=(4, 8))
+
+    ttk.Separator(tab_runtime).grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 8))
     prism_row = ttk.Frame(tab_runtime)
-    prism_row.grid(row=6, column=0, columnspan=3, sticky="ew")
-    ttk.Label(prism_row, text="Optional PrismML llama.cpp fork (for PTQ1_0 / PQ2_0 ternary models)").pack(side="left")
+    prism_row.grid(row=9, column=0, columnspan=3, sticky="ew")
+    ttk.Label(prism_row, text="Optional PrismML llama.cpp fork (only for PTQ1_0 / PQ2_0 ternary models)").pack(side="left")
     ttk.Button(prism_row, text="Get PrismML fork", command=lambda: open_url(RECOMMENDED_LINKS["prismml_fork"])).pack(side="right")
-    ttk.Entry(tab_runtime, textvariable=prismml_folder, width=60).grid(row=7, column=0, padx=(0, 8), pady=(4, 4), sticky="ew")
-    ttk.Button(tab_runtime, text="Browse...", command=lambda: browse_runtime(prismml_folder, "Choose folder containing PrismML llama-server.exe")).grid(row=7, column=1, pady=(4, 4))
+    ttk.Entry(tab_runtime, textvariable=prismml_folder, width=60).grid(row=10, column=0, padx=(0, 8), pady=(4, 4), sticky="ew")
+    ttk.Button(tab_runtime, text="Browse...", command=lambda: browse_runtime(prismml_folder, "Choose folder containing PrismML llama-server.exe")).grid(row=10, column=1, pady=(4, 4))
 
-    # --- Tab 2: Hardware Advisor & Model Sourcing ---
+    # --- Tab 2: Hardware Advisor & Top Recommendation ---
     advisor_text = tk.StringVar()
 
     def refresh_hardware_view(executable: Path | None = None) -> None:
@@ -479,31 +529,168 @@ def graphical_setup() -> bool:
         ram_str = f"{report['ram_mib'] / 1024:.1f} GiB" if report["ram_mib"] else "Not detected"
         vram_str = f"{report['vram_mib'] / 1024:.1f} GiB" if report["vram_mib"] else "None detected"
         gpus_str = ", ".join(report["gpus"]) if report["gpus"] else "None"
+        disk_free = report["disk"].get("free_gib")
+        disk_str = f"{disk_free:.1f} GiB free on {report['disk'].get('drive') or 'current drive'}" if disk_free is not None else "Unknown"
+        primary = report["primary_pick"]
         lines = [
             f"Hardware class: {report['tier']}",
-            f"GPU / VRAM: {vram_str} ({gpus_str})",
-            f"System RAM: {ram_str}",
+            f"GPU / VRAM: {vram_str} ({gpus_str})   |   RAM: {ram_str}   |   Disk: {disk_str}",
             "",
-            "Recommended starting quants & models:",
-            *[f"  • {pick}" for pick in report["recommended_picks"]],
-            "",
-            "Companion files when adding a model in Launchpad:",
-            "  • Main GGUF: if split (-00001-of-0000N.gguf), keep all parts together and pick part 00001.",
-            "  • Vision projector (mmproj-*.gguf): optional, only for image input.",
-            "  • N-gram / PLE shard (--ple): required for Qwen 4 GSQ-RCO when using separate ngram/*.gguf on SSD.",
-            "  • Open Launchpad after setup and click 'Setup & Quant Guide' for interactive sizing per model!",
+            f"TOP RECOMMENDATION: {primary['model']} ({primary['quant']})",
+            f"  Why: {primary['why']}",
+            f"  Speed ({primary['evidence']}): {primary['expected_speed']}",
+            f"  Disk needed: ~{primary['disk_gb_llama']:.0f} GB (llama.cpp)"
+            + (f" or ~{primary['disk_gb_strata']:.0f} GB (with Strata prepared copy)" if primary.get("supports_strata") else ""),
         ]
+        if report["disk_warning"]:
+            lines.append(f"  WARNING: {report['disk_warning']}")
+        lines.append("")
+        lines.append("All starter picks for this hardware:")
+        for pick in report["starter_picks"]:
+            lines.append(f"  • {pick['model']} ({pick['quant']}) [{pick['evidence']}] — {pick['expected_speed']}")
         advisor_text.set("\n".join(lines))
 
-    ttk.Label(tab_advisor, textvariable=advisor_text, justify="left", wraplength=590).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+    ttk.Label(tab_advisor, textvariable=advisor_text, justify="left", wraplength=600).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
     src_btns = ttk.Frame(tab_advisor)
     src_btns.grid(row=1, column=0, columnspan=2, sticky="w")
     ttk.Button(src_btns, text="Refresh Hardware Check", command=lambda: refresh_hardware_view()).pack(side="left", padx=(0, 8))
-    ttk.Button(src_btns, text="Browse Trending GGUFs", command=lambda: open_url(RECOMMENDED_LINKS["hf_trending_gguf"])).pack(side="left", padx=(0, 8))
-    ttk.Button(src_btns, text="Qwen 4 GSQ-RCO GGUFs", command=lambda: open_url(RECOMMENDED_LINKS["qwen4_gsq_rco"])).pack(side="left")
+    ttk.Button(src_btns, text="Qwen 4 GSQ-RCO GGUFs", command=lambda: open_url(RECOMMENDED_LINKS["qwen4_gsq_rco"])).pack(side="left", padx=(0, 8))
+    ttk.Button(src_btns, text="Strata (MIT)", command=lambda: open_url(RECOMMENDED_LINKS["strata_releases"])).pack(side="left", padx=(0, 8))
+    ttk.Button(src_btns, text="Browse Trending GGUFs", command=lambda: open_url(RECOMMENDED_LINKS["hf_trending_gguf"])).pack(side="left")
     refresh_hardware_view()
 
-    # --- Tab 3: OpenCode & LAN Login ---
+    # --- Tab 3: Add / Import First Model (Optional) ---
+    ttk.Label(
+        tab_model,
+        text="Optional: import a model already prepared by Strata or point at an existing GGUF file/folder.\n"
+             "You can also skip this tab and use the Easy Setup Wizard on the Launchpad web page anytime.",
+        justify="left",
+        wraplength=600,
+    ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+    strata_import_frame = ttk.Frame(tab_model)
+    strata_import_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+
+    ttk.Label(tab_model, text="Existing model GGUF file or folder").grid(row=2, column=0, columnspan=3, sticky="w")
+    ttk.Entry(tab_model, textvariable=model_source_var, width=54).grid(row=3, column=0, padx=(0, 6), pady=(4, 8), sticky="ew")
+
+    def scan_selected_model() -> None:
+        raw = model_source_var.get().strip()
+        if not raw:
+            discovered_state["data"] = None
+            scan_summary.set("No model selected yet — Setup will keep your existing models.json unchanged.")
+            rebuild_profile_checks()
+            return
+        disc = setup_wizard.discover_model_files(raw, strata_data_dir=strata_data_var.get().strip())
+        discovered_state["data"] = disc
+        if disc["strata"]["ready"] and strata_folder.get().strip():
+            model_engine_var.set("strata")
+        elif not disc["strata"]["ready"]:
+            model_engine_var.set("llama.cpp")
+        parts = [f"Found: {disc['name'] or 'Unknown model'} ({disc['quant'] or 'Custom'})"]
+        if disc["ple_path"]:
+            parts.append("N-gram (--ple): found")
+        elif disc["is_qwen4"]:
+            parts.append("N-gram (--ple): missing (required for Qwen 4 GSQ-RCO)")
+        if disc["mmproj_path"]:
+            parts.append("Vision projector: found")
+        if disc["strata"]["ready"]:
+            parts.append("Strata prepared files: ready")
+        if disc["disk"].get("free_gib") is not None:
+            parts.append(f"Drive free space: {disc['disk']['free_gib']:.1f} GiB")
+        scan_summary.set(" | ".join(parts))
+        rebuild_profile_checks()
+
+    def pick_model_file() -> None:
+        sel = filedialog.askopenfilename(title="Choose GGUF model file", filetypes=[("GGUF files", "*.gguf"), ("All files", "*.*")])
+        if sel:
+            model_source_var.set(sel)
+            scan_selected_model()
+
+    def pick_model_folder() -> None:
+        sel = filedialog.askdirectory(title="Choose folder containing model files")
+        if sel:
+            model_source_var.set(sel)
+            scan_selected_model()
+
+    ttk.Button(tab_model, text="Pick GGUF...", command=pick_model_file).grid(row=3, column=1, pady=(4, 8))
+    ttk.Button(tab_model, text="Pick Folder...", command=pick_model_folder).grid(row=3, column=2, pady=(4, 8), padx=(4, 0))
+
+    ttk.Label(tab_model, text="Optional Strata data folder (if prepared files live in a separate folder)").grid(row=4, column=0, columnspan=3, sticky="w")
+    ttk.Entry(tab_model, textvariable=strata_data_var, width=54).grid(row=5, column=0, padx=(0, 6), pady=(4, 8), sticky="ew")
+    ttk.Button(
+        tab_model,
+        text="Browse...",
+        command=lambda: (strata_data_var.set(filedialog.askdirectory(title="Choose Strata data folder") or strata_data_var.get()), scan_selected_model()),
+    ).grid(row=5, column=1, pady=(4, 8))
+    ttk.Button(tab_model, text="Scan", command=scan_selected_model).grid(row=5, column=2, pady=(4, 8), padx=(4, 0))
+
+    engine_row = ttk.Frame(tab_model)
+    engine_row.grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 6))
+    ttk.Label(engine_row, text="Engine for this card:").pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(engine_row, text="Strata (fast, when prepared)", variable=model_engine_var, value="strata", command=lambda: rebuild_profile_checks()).pack(side="left", padx=(0, 10))
+    ttk.Radiobutton(engine_row, text="llama.cpp", variable=model_engine_var, value="llama.cpp", command=lambda: rebuild_profile_checks()).pack(side="left")
+
+    scan_summary = tk.StringVar(value="No model selected yet — Setup will keep your existing models.json unchanged.")
+    ttk.Label(tab_model, textvariable=scan_summary, wraplength=600, justify="left").grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 6))
+
+    profiles_frame = ttk.LabelFrame(tab_model, text="Ready-made profiles to create", padding=8)
+    profiles_frame.grid(row=8, column=0, columnspan=3, sticky="ew")
+
+    def rebuild_profile_checks() -> None:
+        for child in profiles_frame.winfo_children():
+            child.destroy()
+        profile_check_vars.clear()
+        disc = discovered_state["data"]
+        if not disc or not disc.get("model_path"):
+            ttk.Label(profiles_frame, text="Pick a GGUF file or detected Strata model above to choose profiles.").pack(anchor="w")
+            return
+        options = setup_wizard.wizard_profile_options(
+            is_qwen4=bool(disc.get("is_qwen4")),
+            engine=model_engine_var.get(),
+            has_mmproj=bool(disc.get("mmproj_path")),
+            has_strata_files=bool((disc.get("strata") or {}).get("ready")),
+        )
+        for opt in options:
+            var = tk.BooleanVar(value=bool(opt.get("default")) and not opt.get("disabled"))
+            profile_check_vars[opt["id"]] = var
+            cb = ttk.Checkbutton(profiles_frame, text=opt["label"], variable=var)
+            if opt.get("disabled"):
+                cb.state(["disabled"])
+            cb.pack(anchor="w")
+
+    def use_strata_import(item: dict) -> None:
+        if item.get("control_dir") and not strata_folder.get().strip():
+            strata_folder.set(item["control_dir"])
+        model_source_var.set(item["model_path"])
+        discovered_state["data"] = {
+            "model_path": item["model_path"],
+            "ple_path": item["ple_path"],
+            "mmproj_path": item["mmproj_path"],
+            "is_qwen4": item["is_qwen4"],
+            "name": item["name"],
+            "family": item["family"],
+            "alias": item["alias"],
+            "quant": item["quant"],
+            "strata": {**item["strata"], "ready": item["ready"], "missing": item["missing"]},
+            "disk": setup_wizard.detect_disk_space(item["model_path"]),
+        }
+        model_engine_var.set("strata" if item["ready"] else "llama.cpp")
+        scan_summary.set(f"Imported from Strata: {item['name']} ({item['quant']}) — ready to create card on Save.")
+        rebuild_profile_checks()
+
+    detected_strata_models = setup_wizard.discover_strata_installed_models()
+    if detected_strata_models:
+        ttk.Label(strata_import_frame, text="Detected existing Strata models:").pack(side="left", padx=(0, 8))
+        for sm in detected_strata_models[:3]:
+            ttk.Button(
+                strata_import_frame,
+                text=f"Import {sm['name']}",
+                command=lambda item=sm: use_strata_import(item),
+            ).pack(side="left", padx=(0, 6))
+    rebuild_profile_checks()
+
+    # --- Tab 4: OpenCode & LAN Login ---
     ttk.Label(tab_integrations, text="Optional OpenCode coding-client integration (editable anytime in Settings)").grid(row=0, column=0, columnspan=2, sticky="w")
     ttk.Checkbutton(
         tab_integrations,
@@ -522,7 +709,7 @@ def graphical_setup() -> bool:
     ttk.Button(
         tab_integrations,
         text="Browse...",
-        command=lambda: opencode_app.set(filedialog.askopenfilename(title="Choose OpenCode.exe", filetypes=[("Executable", "*.exe"), ("All files", "*.*")]) or opencode_app.get()),
+        command=lambda: opencode_app.set(filedialog.askopenfilename(title="Choose opencode-desktop.exe", filetypes=[("Executable", "*.exe"), ("All files", "*.*")]) or opencode_app.get()),
     ).grid(row=5, column=1, pady=(4, 12))
 
     ttk.Separator(tab_integrations).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(2, 10))
@@ -545,18 +732,41 @@ def graphical_setup() -> bool:
                 password.get(),
                 selected_device,
                 prismml_location=prismml_folder.get(),
+                strata_control_dir=strata_folder.get(),
                 opencode_sync=opencode_sync.get(),
                 opencode_config_path=opencode_cfg.get(),
                 opencode_app_path=opencode_app.get(),
             )
+            created_summary = ""
+            disc = discovered_state["data"]
+            if disc and disc.get("model_path"):
+                selected_ids = [pid for pid, var in profile_check_vars.items() if var.get()]
+                chosen_engine = model_engine_var.get()
+                if chosen_engine == "strata" and not (disc.get("strata") or {}).get("ready"):
+                    chosen_engine = "llama.cpp"
+                payload = setup_wizard.build_wizard_card_payload(
+                    model_path=disc["model_path"],
+                    engine=chosen_engine,
+                    name=disc.get("name") or "",
+                    family=disc.get("family") or "",
+                    alias=disc.get("alias") or "",
+                    quant=disc.get("quant") or "",
+                    ple_path=disc.get("ple_path") or "",
+                    mmproj_path=disc.get("mmproj_path") or "",
+                    strata=disc.get("strata") if (disc.get("strata") or {}).get("ready") else None,
+                    selected_profiles=selected_ids,
+                    server_build="prismml" if (prismml_folder.get().strip() and re.search(r"ptq1_0|pq2_0", disc["model_path"], re.IGNORECASE)) else "default",
+                )
+                added = add_model_to_registry_file(payload)
+                created_summary = f"\nAdded model card: {added['group']} ({len(payload['wizard_profiles'])} profiles, engine: {chosen_engine})"
         except (OSError, ValueError) as error:
             messagebox.showerror("Setup could not be saved", str(error), parent=root)
             return
         completed["value"] = True
         messagebox.showinfo(
             "Setup complete",
-            f"Launchpad is configured to use:\n{executable}\n\nDevice: {selected_device}\n"
-            "You can edit config.json or Settings in the Web UI at any time.",
+            f"Launchpad is configured to use:\n{executable}\n\nDevice: {selected_device}{created_summary}\n"
+            "You can add more models anytime using the Easy Setup Wizard on the web page.",
             parent=root,
         )
         root.destroy()
@@ -571,6 +781,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Create Local Model Launchpad config.json")
     parser.add_argument("--llama-server", help="Folder containing llama-server.exe, or the executable itself")
     parser.add_argument("--prismml-server", default="", help="Optional PrismML llama-server.exe folder/path for ternary models")
+    parser.add_argument("--strata-control", default="", help="Optional Strata control folder (contains python and serve)")
     parser.add_argument("--username", default="", help="Optional HTTP Basic username")
     parser.add_argument("--password", default="", help="Optional HTTP Basic password")
     parser.add_argument("--device", default=AUTOMATIC_DEVICE, help="llama.cpp device id, 'auto', or 'none' for CPU")
@@ -600,6 +811,7 @@ def main() -> int:
                 args.password,
                 args.device,
                 prismml_location=args.prismml_server,
+                strata_control_dir=args.strata_control,
                 opencode_sync=args.opencode_sync,
                 opencode_config_path=args.opencode_config,
                 opencode_app_path=args.opencode_app,

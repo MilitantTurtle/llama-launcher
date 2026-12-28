@@ -34,13 +34,31 @@ Requirements:
 - Python 3.11 or newer on `PATH`
 - A recent llama.cpp build containing `llama-server.exe`
 
-Right-click `start-launchpad.ps1`, choose **Run with PowerShell**, and complete the 3-step first-run wizard:
+Right-click `start-launchpad.ps1`, choose **Run with PowerShell**, and complete the 4-step first-run wizard:
 
-1. **Runtime & GPUs:** Point Launchpad at the folder containing `llama-server.exe` (with direct download links for official `llama.cpp` releases and the optional PrismML ternary fork) and inspect available compute devices.
-2. **Quant & Model Guide:** Review detected GPU VRAM and system RAM, starter quant picks (for example Q4_K_M / UD-Q4_K_XL vs MoE RAM offload vs ternary), and Hugging Face GGUF / companion-file links.
-3. **OpenCode & Security:** Optionally enable automatic OpenCode provider sync and/or configure LAN HTTP Basic credentials.
+1. **Runtime & GPUs:** Point Launchpad at the folder containing `llama-server.exe` (with direct download links for official `llama.cpp` releases, optional [Strata](https://github.com/Niko1221/Strata) (MIT licence), and the optional PrismML ternary fork) and inspect available compute devices.
+2. **Recommended Model:** Review detected GPU VRAM, system RAM, free disk space, and the single top recommended model for your hardware class (with clear **Measured** vs **Estimated** speed notes).
+3. **Add / Import Model (Optional):** One-click import any model already prepared by Strata, or point at an existing GGUF file/folder and tick ready-made profiles (Everyday, Thinking, Long context, Pictures) without editing JSON.
+4. **OpenCode & Security:** Optionally enable automatic OpenCode provider sync and/or configure LAN HTTP Basic credentials.
 
-The first run creates `config.json` and an empty `models.json`. Both are deliberately ignored by Git. The browser interface is available at `http://127.0.0.1:8766/` on the host machine.
+The first run creates `config.json` and `models.json` (preserving any existing models, builds, Strata, Goose, or Swampnet settings if re-run). Both are deliberately ignored by Git. The browser interface is available at `http://127.0.0.1:8766/` on the host machine.
+
+### Easy Setup Wizard (Web UI)
+
+Once Launchpad is open in your browser, click **Easy Setup Wizard** in the toolbar (or on the welcome card when no models are registered yet) to add or import models step by step without editing JSON:
+
+1. **Hardware & Model:** Shows detected GPU, VRAM, RAM, free disk space, any models already prepared in **Strata** (ready for one-click import), and one top recommendation for your hardware class — or choose **I already have a model file or folder**.
+2. **Engine:** Choose **Strata** (offered where supported on NVIDIA GPUs, with a folder picker for Strata's `control` folder) or **llama.cpp** (works everywhere).
+3. **Find Files:** Browse to a single `.gguf` file or **Scan Folder** to auto-detect existing GGUFs, companion `--ple` n-gram shards, `mmproj` vision projectors, and Strata prepared files (`trunk40-*.gguf`, `expert-profile-*.bin`, `mtp-rt-*`, `packs/*`). If Strata files are not prepared yet, you can preview `strata launch --plan --output json` first before confirming any download or preparation.
+4. **Profiles:** Tick ready-made profiles (such as *Everyday fast — Strata Instruct 128K (MTP)*, *Thinking / Coding*, *Long context 128K*, *Pictures*, or *llama.cpp fallback*) and create the card atomically.
+
+#### Step-by-step: Qwen 4 35B A3B GSQ-RCO on 8 GB VRAM + 32 GB RAM
+
+For an 8 GB NVIDIA GPU with 32 GB RAM (for example an RTX 3060 Ti 8 GB), the recommended model is **Qwen 4 35B A3B GSQ-RCO (`IQ3_XXS`)** from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):
+
+1. Make sure you have enough free **SSD** space: about **57 GB** for `llama.cpp` alone (`15.5 GB` main shard + `41 GB` BF16 n-gram `--ple` shard + optional `0.9 GB` vision `mmproj`), or about **75 GB** if also preparing files for **Strata** (`+17.4 GB`).
+2. **Fastest option — Strata (optional, MIT):** Install [Strata](https://github.com/Niko1221/Strata), then open **Easy Setup Wizard** in Launchpad. If you already prepared Qwen 4 in Strata, click **Import from Strata** on Step 1. Otherwise, pick Strata's `control` folder on Step 2, point at your files or preview/prepare via Strata on Step 3, and create the card with **Strata Instruct 128K (MTP)** (measured at **100.8 tok/s decode / 1,739 tok/s prefill** at 128K, ~7.4 GB total VRAM, 12–14 GB RAM on RTX 3060 Ti 8 GB + 32 GB RAM).
+3. **Standard option — `llama.cpp` v1.1.1+:** Choose **llama.cpp** on Step 2, point at the folder containing `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` and `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, and create the 64K `f16` / 128K `q8_0` profiles (`batch/ubatch 2048/2048`, `fit on`, MTP off; measured at **23–26 tok/s decode / 1,060–1,190 prefill** at 64K).
 
 On Windows, Launchpad then runs as **Local Model Launchpad** with its own icon, instead of showing up as `pythonw.exe`. See [Its own name in Windows](#its-own-name-in-windows).
 
@@ -76,7 +94,7 @@ Selecting a `.gguf` automatically inspects its GGUF header and file size against
 - **System Fit & GGUF Inspect** reports combined shard sizes, detected architecture/native context, whether an MTP draft head was detected, and whether missing split shards need a separate `--ple` N-gram file attached.
 - **llama.cpp builds (`server.builds`):** Register optional alternate binaries (such as PrismML's ternary fork) under `server.builds` in `config.json`, then pick builds per model in Add Model or directly on model cards.
 - **Builds for one model only:** give a build `only_files`, a file name pattern (regular expression), and it is reserved for matching GGUFs. Other models can't use it, matching models can't use any other build, and Add Model picks it by itself. See [NVIDIA Dory 2.0](#nvidia-dory-20).
-- **Strata engine (optional):** set `strata.control_dir` in `config.json` to the `control` folder of a Strata install (the folder with `python\python.exe` and `serve\`) to run Qwen 4 GSQ-RCO cards on Strata's own server instead of `llama-server`, on the same model port, so OpenCode, OpenWebUI and the tray keep working. A card gets a `strata` block that points at the files Strata prepares once (`trunk_path`: the 40-block trunk-view GGUF, `pack_path`, optional `expert_profile`, `mtp_path` for the MTP drafter runtime), and profiles with `"engine": "strata"`. Pick **Strata engine** in the card's build menu to show those profiles (the card and the tray then list only the chosen engine's profiles; choices without profiles are greyed out). Context, image input, MTP and sampling come from the normal profile fields; each launch writes a Strata run config under `logs\strata-runs`. The trunk view is a normal GGUF, so `llama-server` can load it too (with `--ple` for the N-gram shard). Launches are refused while Strata's own launcher serves on `strata.outside_port` (default 8091).
+- **Strata engine (optional, [MIT](https://github.com/Niko1221/Strata)):** configure `strata.control_dir` via **Easy Setup Wizard** or `setup.py` (or set it in `config.json` to Strata's `control` folder with `python\python.exe` and `serve\`) to run Qwen 4 GSQ-RCO cards on Strata's own server instead of `llama-server`, on the same model port, so OpenCode, OpenWebUI and the tray keep working. Pick **Strata engine** in the card's build menu to show Strata profiles (the card and the tray then list only the chosen engine's profiles; choices without profiles are greyed out). Context, image input, MTP and sampling come from the normal profile fields; each launch writes a Strata run config under `logs\strata-runs`. The trunk view is a normal GGUF, so `llama-server` can load it too (with `--ple` for the N-gram shard). Launches are refused while Strata's own launcher serves on `strata.outside_port` (default 8091).
 - **Modern `llama.cpp` support:** Launchpad uses `--load-mode none` on v1.0+ builds that removed `--no-mmap`, passes `--ple` for separate N-gram shards, and exposes an inline **MTP (`draft-mtp`)** toggle on supported models.
 - Choosing a model GGUF fills a readable model name and inferred family from the filename while preserving later manual edits. Matching `preset-library.json` entries label each profile value as **From preset**, **Your value**, **Fallback**, or **Ignored**.
 - **Possibly a known model:** when no preset pattern matches exactly (a newer version, a renamed fine-tune), Add Model compares the family name, version and parameter size from the filename and the GGUF metadata (`general.name`, `general.basename`, base-model names) and asks whether to apply a similar library preset or to copy every profile, including context, KV cache and batch settings, from one of your similar model cards. Nothing is applied unless you choose it.
@@ -91,6 +109,7 @@ Right-clicking the Launchpad tray icon provides:
 - Active API helpers: **Open API endpoint** (`/v1/models`), **Copy API URL** (`/v1`), and **Copy model alias**
 - **Connected services** submenu with fast parallel status checks plus Open / Start / Stop / Restart (preserving Launchpad's managed-service ownership and Llama Mayhem rules)
 - Optional **Open OpenCode**, **Open Goose** and **Open Swampnet** shortcuts when they are configured (the launcher page shows matching cards that open the app on the Launchpad PC)
+- **Check for updates** in the tray menu and **GitHub Updates** in Launcher Settings: checks `MilitantTurtle/llama-launcher` on GitHub only when you click Check (no surprise background internet traffic). Applies updates via `git pull --ff-only` on Git clones or a checksum-verified ZIP overlay on downloaded archives while preserving `config.json`, `models.json`, `settings.json`, and local logs/backups.
 - Windows taskbar balloon notifications showing loaded profile readiness (port, context window, KV cache, and MTP state) and surfacing tray launch, stop, restart, service, or clipboard errors instead of only writing to the log
 
 In **Launcher Settings**, you can enable **OpenCode Sync** (`opencode_sync`) to keep OpenCode's `launchpad` provider and active `launchpad/current` context window synced as models are added or launched, updating `provider.launchpad` cleanly even in commented `.jsonc` files with trailing commas.

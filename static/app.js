@@ -442,12 +442,14 @@ function renderCatalog() {
     if (!state.catalog.length) {
       root.innerHTML = `
         <div class="empty-card">
-          <p>No models registered yet. Check what fits your hardware or add a GGUF model to get started.</p>
+          <p>No models registered yet. Use the Easy Setup Wizard to pick a recommended model or import existing GGUF / Strata models.</p>
           <div class="empty-actions">
+            <button class="button" type="button" id="empty-wizard-button">Easy Setup Wizard</button>
             <button class="button secondary" type="button" id="empty-guide-button">Setup &amp; Quant Guide</button>
-            <button class="button" type="button" id="empty-add-button">+ Add a model</button>
+            <button class="button secondary" type="button" id="empty-add-button">+ Add a model</button>
           </div>
         </div>`;
+      root.querySelector("#empty-wizard-button")?.addEventListener("click", openEasyWizard);
       root.querySelector("#empty-guide-button")?.addEventListener("click", openSetupGuide);
       root.querySelector("#empty-add-button")?.addEventListener("click", openAddModel);
     } else {
@@ -2013,12 +2015,19 @@ function renderAdvisorPayload(data) {
       </div>`;
   }).join("");
 
-  const picksHtml = (rec.starter_picks || []).map((pick) => `
+  const picksHtml = (rec.starter_picks || []).map((pick) => {
+    const badge = pick.evidence === "measured"
+      ? '<span class="evidence-badge measured">Measured</span>'
+      : '<span class="evidence-badge estimated">Estimated</span>';
+    const speedLine = pick.expected_speed ? `<small class="advisor-speed">${escapeHtml(pick.expected_speed)}</small>` : "";
+    return `
     <div class="advisor-pick-card">
-      <small>${escapeHtml(pick.use_case)}</small>
+      <div class="advisor-pick-top"><small>${escapeHtml(pick.use_case)}</small>${badge}</div>
       <strong>${escapeHtml(pick.model)}</strong>
       <p><strong>${escapeHtml(pick.quant)}</strong> — ${escapeHtml(pick.notes)}</p>
-    </div>`).join("");
+      ${speedLine}
+    </div>`;
+  }).join("");
 
   const tipsHtml = (rec.tips || []).map((tip) => `<li>${escapeHtml(tip)}</li>`).join("");
 
@@ -2090,6 +2099,444 @@ function openSetupGuide() {
 
 function closeSetupGuide() {
   el("setup-guide-modal").classList.add("hidden");
+}
+
+const wizardState = {
+  step: 1,
+  mode: "recommended",
+  info: null,
+  engine: "llama.cpp",
+  discovered: null,
+  profileOptions: [],
+  createdModel: null,
+};
+
+function renderWizardStep() {
+  const step = wizardState.step;
+  document.querySelectorAll("#wizard-steps-bar .wizard-step").forEach((node) => {
+    const num = Number(node.dataset.step);
+    node.classList.toggle("active", num === step);
+    node.classList.toggle("done", num < step);
+  });
+  for (let i = 1; i <= 4; i += 1) {
+    el(`wizard-pane-${i}`)?.classList.toggle("hidden", step !== i);
+  }
+  el("wizard-pane-done")?.classList.toggle("hidden", step !== 5);
+  el("wizard-footer-actions")?.classList.toggle("hidden", step === 5);
+  el("wizard-back-btn")?.classList.toggle("hidden", step <= 1 || step === 5);
+  el("wizard-next-btn")?.classList.toggle("hidden", step === 1 || step >= 4);
+  el("wizard-create-btn")?.classList.toggle("hidden", step !== 4);
+
+  if (step === 2) {
+    const info = wizardState.info || {};
+    const primary = (info.recommendations || {}).primary_pick || {};
+    const hasNvidia = Boolean((info.hardware || {}).has_nvidia);
+    const strataReady = Boolean((info.strata || {}).available);
+    const supportsStrata = wizardState.mode === "existing" ? true : Boolean(primary.supports_strata);
+    const strataRadio = el("wizard-engine-strata");
+    const llamaRadio = el("wizard-engine-llama");
+    const strataCard = el("wizard-engine-strata-card");
+    const canOfferStrata = supportsStrata && hasNvidia;
+    strataRadio.disabled = !canOfferStrata;
+    strataCard.classList.toggle("disabled", !canOfferStrata);
+    if (!canOfferStrata) {
+      wizardState.engine = "llama.cpp";
+      el("wizard-engine-strata-note").textContent = !hasNvidia
+        ? "No NVIDIA GPU was detected — llama.cpp is the right choice here."
+        : "This recommended model runs on llama.cpp.";
+    } else if (strataReady) {
+      el("wizard-engine-strata-note").textContent = "Strata detected on this PC! Runs Qwen 4 35B A3B GSQ-RCO with MTP at ~100 tok/s (measured on 8 GB RTX 3060 Ti).";
+    } else {
+      el("wizard-engine-strata-note").textContent = "Optional NVIDIA accelerator (MIT). Install Strata and point to its control folder below, or pick llama.cpp to start immediately.";
+    }
+    strataRadio.checked = wizardState.engine === "strata";
+    llamaRadio.checked = wizardState.engine !== "strata";
+    el("wizard-strata-config-box").classList.toggle("hidden", !canOfferStrata);
+    el("wizard-strata-status").textContent = strataReady
+      ? `Detected Strata control folder: ${info.strata.control_dir}`
+      : "Strata is not configured yet (optional — you can still use llama.cpp).";
+  }
+
+  if (step === 3) {
+    el("wizard-strata-data-row").classList.toggle("hidden", wizardState.engine !== "strata");
+    renderWizardFilesReport();
+  }
+
+  if (step === 4) {
+    renderWizardProfilesStep();
+  }
+}
+
+function renderWizardStep1() {
+  const info = wizardState.info;
+  if (!info) return;
+  const hw = info.hardware || {};
+  const rec = info.recommendations || {};
+  const disk = info.disk || {};
+  const primary = rec.primary_pick || {};
+  const vramText = hw.vram_total_mib ? `${(hw.vram_total_mib / 1024).toFixed(1)} GiB` : "None detected";
+  const ramText = hw.ram_total_mib ? `${(hw.ram_total_mib / 1024).toFixed(1)} GiB` : "Unknown";
+  const diskText = disk.free_gib != null ? `${disk.free_gib} GiB free (${disk.drive || ""})` : "Unknown";
+  const strataText = info.strata?.available ? "Installed" : "Not configured (optional)";
+
+  el("wizard-hw-strip").innerHTML = `
+    <div class="advisor-hw-item"><small>HARDWARE CLASS</small><strong>${escapeHtml(rec.tier || "Detected")}</strong></div>
+    <div class="advisor-hw-item"><small>GPU / VRAM</small><strong>${escapeHtml(vramText)}</strong></div>
+    <div class="advisor-hw-item"><small>SYSTEM RAM</small><strong>${escapeHtml(ramText)}</strong></div>
+    <div class="advisor-hw-item"><small>DISK FREE</small><strong>${escapeHtml(diskText)}</strong></div>
+    <div class="advisor-hw-item"><small>STRATA ENGINE</small><strong>${escapeHtml(strataText)}</strong></div>`;
+
+  const warnBox = el("wizard-disk-warning");
+  if (rec.disk_warning) {
+    warnBox.textContent = rec.disk_warning;
+    warnBox.classList.remove("hidden");
+  } else {
+    warnBox.classList.add("hidden");
+  }
+
+  const strataModels = info.strata_models || [];
+  const strataSec = el("wizard-strata-imports-section");
+  if (strataModels.length) {
+    strataSec.classList.remove("hidden");
+    el("wizard-strata-imports").innerHTML = strataModels.map((item, idx) => `
+      <div class="wizard-import-row">
+        <div>
+          <strong>${escapeHtml(item.name)}</strong>
+          <small>${escapeHtml(item.quant)} · ${item.ready ? "Prepared files ready" : `Missing: ${escapeHtml((item.missing || []).join(", "))}`}${item.already_registered ? " · Already in Launchpad" : ""}</small>
+        </div>
+        <button class="button secondary wizard-strata-import-btn" type="button" data-idx="${idx}" ${item.ready ? "" : "disabled"}>
+          ${item.already_registered ? "Import another copy" : "Import from Strata"}
+        </button>
+      </div>`).join("");
+    el("wizard-strata-imports").querySelectorAll(".wizard-strata-import-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const chosen = strataModels[Number(btn.dataset.idx)];
+        if (!chosen) return;
+        if (chosen.control_dir) el("wizard-strata-control-input").value = chosen.control_dir;
+        el("wizard-search-input").value = chosen.model_path || "";
+        wizardState.mode = "strata-import";
+        wizardState.engine = "strata";
+        wizardState.discovered = {
+          model_path: chosen.model_path,
+          ple_path: chosen.ple_path,
+          mmproj_path: chosen.mmproj_path,
+          is_qwen4: chosen.is_qwen4,
+          name: chosen.name,
+          family: chosen.family,
+          alias: chosen.alias,
+          quant: chosen.quant,
+          strata: { ...chosen.strata, ready: chosen.ready, missing: chosen.missing },
+          missing_llama: [],
+          missing_strata: chosen.missing || [],
+          disk: info.disk,
+        };
+        wizardState.profileOptions = [
+          { id: "strata_instruct_128k", label: "Everyday fast — Strata Instruct 128K (MTP)", detail: "Recommended daily profile: 128K context, direct answers, MTP on.", default: true },
+          { id: "strata_thinking_128k", label: "Thinking / Coding — Strata Thinking 128K (MTP)", detail: "128K context with high reasoning effort and MTP on.", default: true },
+          { id: "strata_compact_64k", label: "Compact 64K — Strata Instruct & Thinking 64K (MTP)", detail: "64K context variants for lighter RAM usage.", default: false },
+          { id: "strata_vision_64k", label: "Pictures — Strata Image 64K (MTP)", detail: chosen.mmproj_path ? "Adds Instruct & Thinking 64K profiles with image input." : "Requires mmproj-BF16.gguf.", default: Boolean(chosen.mmproj_path), disabled: !chosen.mmproj_path },
+          { id: "llama_fallback", label: "Also add llama.cpp fallback profiles (64K f16 & 128K q8_0)", detail: "Lets you switch engines on the card anytime.", default: true },
+        ];
+        wizardState.step = 4;
+        renderWizardStep();
+      });
+    });
+  } else {
+    strataSec.classList.add("hidden");
+  }
+
+  const badge = primary.evidence === "measured"
+    ? '<span class="evidence-badge measured">Measured</span>'
+    : '<span class="evidence-badge estimated">Estimated</span>';
+  const diskLine = primary.supports_strata
+    ? `~${primary.disk_gb_llama} GB (llama.cpp) or ~${primary.disk_gb_strata} GB (with Strata prepared copy)`
+    : `~${primary.disk_gb} GB`;
+  const filesHtml = (primary.files || []).length
+    ? `<ul class="wizard-file-links">${primary.files.map((f) => `
+        <li><strong>${escapeHtml(f.label)}</strong> (${escapeHtml(String(f.size_gb))} GB${f.required ? "" : ", optional"}) — <a class="inline-link" href="${escapeHtml(f.url)}" target="_blank" rel="noopener noreferrer">Hugging Face &#8599;</a></li>`).join("")}</ul>`
+    : "";
+
+  el("wizard-primary-pick").innerHTML = `
+    <div class="wizard-pick-head">
+      <div>
+        <strong>${escapeHtml(primary.model || "Local GGUF Model")}</strong>
+        <span class="wizard-pick-quant">${escapeHtml(primary.quant || "")}</span>
+      </div>
+      ${badge}
+    </div>
+    <p>${escapeHtml(primary.why || "")}</p>
+    <p class="form-note"><strong>Speed:</strong> ${escapeHtml(primary.expected_speed || "")}</p>
+    <p class="form-note"><strong>Disk needed:</strong> ${escapeHtml(diskLine)} · <a class="inline-link" href="${escapeHtml(primary.url || "#")}" target="_blank" rel="noopener noreferrer">Model page on Hugging Face &#8599;</a></p>
+    ${filesHtml}`;
+}
+
+function renderWizardFilesReport() {
+  const disc = wizardState.discovered;
+  const report = el("wizard-files-report");
+  const prepBox = el("wizard-strata-prep-box");
+  if (!disc) {
+    report.innerHTML = '<p class="form-note">Pick a GGUF file or scan a folder above. Companion files (--ple n-gram shards, mmproj projectors, and Strata prepared files) are detected automatically.</p>';
+    prepBox.classList.add("hidden");
+    return;
+  }
+  const rows = [
+    { label: "Main GGUF", ok: Boolean(disc.model_path), value: disc.model_path || "Not found yet" },
+    { label: "N-gram / PLE (--ple)", ok: Boolean(disc.ple_path), optional: !disc.is_qwen4, value: disc.ple_path || (disc.is_qwen4 ? "Missing (required for Qwen 4 GSQ-RCO)" : "Not needed") },
+    { label: "Vision projector (mmproj)", ok: Boolean(disc.mmproj_path), optional: true, value: disc.mmproj_path || "Not found (optional, only for pictures)" },
+  ];
+  if (wizardState.engine === "strata") {
+    rows.push({
+      label: "Strata prepared files",
+      ok: Boolean(disc.strata?.ready),
+      value: disc.strata?.ready
+        ? `Ready (${disc.strata.model_name}${disc.strata.mtp_path ? " + MTP" : ""})`
+        : `Not found yet (${(disc.strata?.missing || []).join("; ")})`,
+    });
+  }
+  const diskText = disc.disk?.free_gib != null ? `Drive free space: ${disc.disk.free_gib} GiB on ${disc.disk.drive || disc.disk.path}` : "";
+  report.innerHTML = `
+    <div class="wizard-check-list">
+      ${rows.map((r) => `
+        <div class="wizard-check-item ${r.ok ? "ok" : (r.optional ? "opt" : "miss")}">
+          <strong>${escapeHtml(r.label)}</strong>
+          <span>${escapeHtml(r.value)}</span>
+        </div>`).join("")}
+    </div>
+    ${diskText ? `<p class="form-note">${escapeHtml(diskText)}</p>` : ""}`;
+
+  const needsPrep = wizardState.engine === "strata" && disc.is_qwen4 && !disc.strata?.ready && Boolean(wizardState.info?.strata?.available || el("wizard-strata-control-input").value.trim());
+  prepBox.classList.toggle("hidden", !needsPrep);
+}
+
+function renderWizardProfilesStep() {
+  const disc = wizardState.discovered || {};
+  if (!el("wizard-card-name").value.trim() && disc.name) {
+    el("wizard-card-name").value = disc.name;
+  }
+  const options = wizardState.profileOptions || [];
+  el("wizard-profiles-list").innerHTML = options.map((opt) => `
+    <label class="wizard-profile-check ${opt.disabled ? "disabled" : ""}">
+      <input type="checkbox" name="wizard-profile" value="${escapeHtml(opt.id)}" ${opt.default && !opt.disabled ? "checked" : ""} ${opt.disabled ? "disabled" : ""}>
+      <div>
+        <strong>${escapeHtml(opt.label)}</strong>
+        <small>${escapeHtml(opt.detail || "")}</small>
+      </div>
+    </label>`).join("");
+}
+
+async function openEasyWizard() {
+  wizardState.step = 1;
+  wizardState.mode = "recommended";
+  wizardState.discovered = null;
+  wizardState.profileOptions = [];
+  wizardState.createdModel = null;
+  el("wizard-card-name").value = "";
+  el("wizard-strata-plan-output").classList.add("hidden");
+  el("wizard-folder-models-section").classList.add("hidden");
+  el("easy-wizard-modal").classList.remove("hidden");
+  renderWizardStep();
+  try {
+    const info = await request("/api/wizard/state");
+    wizardState.info = info;
+    wizardState.engine = info.recommendations?.primary_pick?.recommended_engine || "llama.cpp";
+    if (info.strata?.control_dir) el("wizard-strata-control-input").value = info.strata.control_dir;
+    if (info.strata?.data_dir) el("wizard-strata-data-input").value = info.strata.data_dir;
+    for (const id of ["wizard-strata-control-browse", "wizard-browse-gguf", "wizard-browse-folder", "wizard-browse-strata-data"]) {
+      el(id)?.classList.toggle("hidden", !state.localFilePicker);
+    }
+    renderWizardStep1();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function closeEasyWizard() {
+  el("easy-wizard-modal").classList.add("hidden");
+}
+
+async function pickWizardPath(kind, inputId, afterPick) {
+  try {
+    const result = await request("/api/file-picker", {
+      method: "POST",
+      body: JSON.stringify({ kind, initial_path: el(inputId).value.trim() }),
+    });
+    if (result.path) {
+      el(inputId).value = result.path;
+      if (afterPick) await afterPick();
+    }
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function scanWizardFiles() {
+  const searchPath = el("wizard-search-input").value.trim();
+  const strataData = el("wizard-strata-data-input").value.trim();
+  if (!searchPath && !strataData) {
+    toast("Enter or browse to a model file or folder first", true);
+    return;
+  }
+  try {
+    const res = await request("/api/wizard/scan", {
+      method: "POST",
+      body: JSON.stringify({
+        search_path: searchPath,
+        strata_data_dir: strataData,
+        preferred_model_id: wizardState.mode === "recommended" ? (wizardState.info?.recommendations?.primary_pick?.id || "") : "",
+        engine: wizardState.engine,
+      }),
+    });
+    wizardState.discovered = res.discovered;
+    wizardState.profileOptions = res.profile_options || [];
+    if (res.discovered?.name) el("wizard-card-name").value = res.discovered.name;
+    const folderModels = res.folder_models || [];
+    const folderSec = el("wizard-folder-models-section");
+    if (folderModels.length > 1) {
+      folderSec.classList.remove("hidden");
+      el("wizard-folder-models").innerHTML = folderModels.map((m, idx) => `
+        <div class="wizard-import-row">
+          <div>
+            <strong>${escapeHtml(m.name)}</strong>
+            <small>${escapeHtml(m.quant)} · ${escapeHtml(String(m.size_gib))} GiB${m.ple_path ? " · +PLE" : ""}${m.mmproj_path ? " · +Vision" : ""}${m.already_registered ? " · Already added" : ""}</small>
+          </div>
+          <button class="button secondary wizard-pick-folder-model" type="button" data-idx="${idx}">Select</button>
+        </div>`).join("");
+      el("wizard-folder-models").querySelectorAll(".wizard-pick-folder-model").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const picked = folderModels[Number(btn.dataset.idx)];
+          if (!picked) return;
+          el("wizard-search-input").value = picked.model_path;
+          scanWizardFiles();
+        });
+      });
+    } else {
+      folderSec.classList.add("hidden");
+    }
+    renderWizardFilesReport();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function saveWizardStrataConfig() {
+  const controlDir = el("wizard-strata-control-input").value.trim();
+  if (!controlDir) {
+    toast("Choose Strata's control folder first", true);
+    return;
+  }
+  try {
+    const res = await request("/api/wizard/strata-config", {
+      method: "POST",
+      body: JSON.stringify({ control_dir: controlDir }),
+    });
+    if (wizardState.info) {
+      wizardState.info.strata = res.strata;
+      wizardState.info.strata_models = res.strata_models || [];
+    }
+    if (res.strata?.data_dir && !el("wizard-strata-data-input").value.trim()) {
+      el("wizard-strata-data-input").value = res.strata.data_dir;
+    }
+    el("wizard-strata-status").textContent = `Saved Strata control folder: ${res.strata.control_dir}`;
+    toast("Strata configured");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function previewWizardStrataPlan() {
+  const out = el("wizard-strata-plan-output");
+  out.classList.remove("hidden");
+  out.textContent = "Running strata launch --plan --output json (read-only)…";
+  try {
+    const res = await request("/api/wizard/strata-plan", {
+      method: "POST",
+      body: JSON.stringify({
+        control_dir: el("wizard-strata-control-input").value.trim(),
+        data_dir: el("wizard-strata-data-input").value.trim(),
+        model_path: wizardState.discovered?.model_path || el("wizard-search-input").value.trim(),
+        vision: Boolean(wizardState.discovered?.mmproj_path),
+      }),
+    });
+    out.textContent = res.plan ? JSON.stringify(res.plan, null, 2) : (res.raw_output || "Plan returned no output.");
+  } catch (error) {
+    out.textContent = `Plan failed: ${error.message}`;
+  }
+}
+
+async function prepareWizardStrata() {
+  if (!window.confirm(
+    "Prepare this model with Strata now? Strata will download any missing files (~15–75 GB depending on what is already present), prepare the trunk/pack (~17.4 GB), and then stop its server automatically."
+  )) {
+    return;
+  }
+  const btn = el("wizard-strata-prepare-btn");
+  btn.disabled = true;
+  btn.textContent = "Preparing with Strata…";
+  try {
+    const res = await request("/api/wizard/strata-prepare", {
+      method: "POST",
+      body: JSON.stringify({
+        control_dir: el("wizard-strata-control-input").value.trim(),
+        data_dir: el("wizard-strata-data-input").value.trim(),
+        model_path: wizardState.discovered?.model_path || el("wizard-search-input").value.trim(),
+        vision: Boolean(wizardState.discovered?.mmproj_path),
+      }),
+    });
+    wizardState.discovered = res.discovered;
+    toast("Strata preparation complete");
+    await scanWizardFiles();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Download / Prepare with Strata";
+  }
+}
+
+async function createWizardModel() {
+  const disc = wizardState.discovered;
+  if (!disc || !disc.model_path) {
+    toast("Locate a valid GGUF model file first", true);
+    return;
+  }
+  const selected = [...document.querySelectorAll('#wizard-profiles-list input[name="wizard-profile"]:checked')].map((n) => n.value);
+  const btn = el("wizard-create-btn");
+  btn.disabled = true;
+  btn.textContent = "Creating…";
+  try {
+    const res = await request("/api/wizard/create", {
+      method: "POST",
+      body: JSON.stringify({
+        model_path: disc.model_path,
+        engine: wizardState.engine === "strata" && disc.strata?.ready ? "strata" : "llama.cpp",
+        strata_control_dir: el("wizard-strata-control-input").value.trim(),
+        name: el("wizard-card-name").value.trim() || disc.name,
+        family: disc.family,
+        alias: disc.alias,
+        quant: disc.quant,
+        ple_path: disc.ple_path || "",
+        mmproj_path: disc.mmproj_path || "",
+        strata: disc.strata?.ready ? disc.strata : null,
+        selected_profiles: selected,
+        is_moe_offload: Boolean(disc.is_qwen4 || /a\d+b/i.test(disc.name || "")),
+      }),
+    });
+    state.catalog = res.catalog;
+    wizardState.createdModel = res.model;
+    renderFilters();
+    renderCatalog();
+    el("wizard-done-summary").innerHTML = `
+      <strong>Created ${escapeHtml(res.model.group || res.model.name)}</strong>
+      <p>Added ${escapeHtml(String(res.created_profiles))} ready-made profile(s). Primary profile: <code>${escapeHtml(res.model.mode || res.model.name)}</code>.</p>`;
+    wizardState.step = 5;
+    renderWizardStep();
+    toast("Model card created");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Create model card";
+  }
 }
 
 async function pollStatus() {
@@ -2217,6 +2664,80 @@ document.querySelectorAll(".app-launch-card").forEach((button) => {
 });
 el("restart-button").addEventListener("click", restartModel);
 el("stop-button").addEventListener("click", stopModel);
+el("easy-wizard-button").addEventListener("click", openEasyWizard);
+el("easy-wizard-close").addEventListener("click", closeEasyWizard);
+el("wizard-cancel-btn").addEventListener("click", closeEasyWizard);
+el("wizard-done-close").addEventListener("click", closeEasyWizard);
+el("easy-wizard-modal").addEventListener("click", (event) => {
+  if (event.target === el("easy-wizard-modal")) closeEasyWizard();
+});
+el("wizard-choose-recommended").addEventListener("click", () => {
+  wizardState.mode = "recommended";
+  wizardState.step = 2;
+  renderWizardStep();
+});
+el("wizard-choose-existing").addEventListener("click", () => {
+  wizardState.mode = "existing";
+  wizardState.step = 2;
+  renderWizardStep();
+});
+document.querySelectorAll('input[name="wizard-engine"]').forEach((radio) => {
+  radio.addEventListener("change", () => {
+    wizardState.engine = radio.value;
+    renderWizardStep();
+  });
+});
+el("wizard-strata-control-browse").addEventListener("click", () => pickWizardPath("strata_control", "wizard-strata-control-input", saveWizardStrataConfig));
+el("wizard-strata-control-save").addEventListener("click", saveWizardStrataConfig);
+el("wizard-browse-gguf").addEventListener("click", () => pickWizardPath("model", "wizard-search-input", scanWizardFiles));
+el("wizard-browse-folder").addEventListener("click", () => pickWizardPath("folder", "wizard-search-input", scanWizardFiles));
+el("wizard-browse-strata-data").addEventListener("click", () => pickWizardPath("strata_data", "wizard-strata-data-input", scanWizardFiles));
+el("wizard-scan-btn").addEventListener("click", scanWizardFiles);
+el("wizard-strata-plan-btn").addEventListener("click", previewWizardStrataPlan);
+el("wizard-strata-prepare-btn").addEventListener("click", prepareWizardStrata);
+el("wizard-back-btn").addEventListener("click", () => {
+  if (wizardState.step > 1) {
+    wizardState.step -= 1;
+    renderWizardStep();
+  }
+});
+el("wizard-next-btn").addEventListener("click", async () => {
+  if (wizardState.step === 2) {
+    wizardState.step = 3;
+    renderWizardStep();
+    if (el("wizard-search-input").value.trim() || el("wizard-strata-data-input").value.trim()) {
+      await scanWizardFiles();
+    }
+    return;
+  }
+  if (wizardState.step === 3) {
+    if (!wizardState.discovered?.model_path) {
+      if (el("wizard-search-input").value.trim()) {
+        await scanWizardFiles();
+      }
+      if (!wizardState.discovered?.model_path) {
+        toast("Choose or scan a GGUF model file first", true);
+        return;
+      }
+    }
+    if (wizardState.engine === "strata" && !wizardState.discovered?.strata?.ready) {
+      wizardState.engine = "llama.cpp";
+      toast("Strata prepared files weren't found — continuing with llama.cpp profiles");
+      await scanWizardFiles();
+    }
+    wizardState.step = 4;
+    renderWizardStep();
+  }
+});
+el("wizard-create-btn").addEventListener("click", createWizardModel);
+el("wizard-add-another").addEventListener("click", openEasyWizard);
+el("wizard-launch-now").addEventListener("click", async () => {
+  const created = wizardState.createdModel;
+  closeEasyWizard();
+  if (created?.id) {
+    await launchModel(created.id);
+  }
+});
 el("setup-guide-button").addEventListener("click", openSetupGuide);
 el("setup-guide-close").addEventListener("click", closeSetupGuide);
 el("setup-guide-done").addEventListener("click", closeSetupGuide);

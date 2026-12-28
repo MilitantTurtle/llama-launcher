@@ -53,6 +53,7 @@ async function initializeSettings() {
     updatePreview("settings-vane-preview", settings.vane_url);
     el("settings-connection-dot").classList.add("online");
     el("settings-connection-label").textContent = "Online";
+    await refreshUpdateInfo();
   } catch (error) {
     el("settings-connection-label").textContent = "Unavailable";
     toast(error.message, true);
@@ -115,6 +116,57 @@ el("settings-form").addEventListener("submit", async (event) => {
     toast(error.message, true);
   } finally {
     submit.disabled = false;
+  }
+});
+
+function renderUpdateInfo(info) {
+  if (!info) return;
+  const ver = `v${info.current || "1.0.0"}` + (info.local_commit ? ` (${info.local_commit}, ${info.install_mode})` : ` (${info.install_mode || "zip"})`);
+  el("update-current-version").textContent = `Installed: ${ver}`;
+  el("update-status-message").textContent = info.msg || "Click Check for updates to query GitHub.";
+  if (info.url) el("update-github-link").href = info.url;
+  const canInstall = info.state === "available";
+  el("update-install-button").classList.toggle("hidden", !canInstall);
+}
+
+async function refreshUpdateInfo() {
+  try {
+    renderUpdateInfo(await request("/api/update"));
+  } catch (error) {
+    el("update-status-message").textContent = error.message;
+  }
+}
+
+el("update-check-button")?.addEventListener("click", async () => {
+  const btn = el("update-check-button");
+  btn.disabled = true;
+  el("update-status-message").textContent = "Checking GitHub…";
+  try {
+    const info = await request("/api/update/check", { method: "POST", body: "{}" });
+    renderUpdateInfo(info);
+    toast(info.msg || "Checked GitHub");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+el("update-install-button")?.addEventListener("click", async () => {
+  if (!window.confirm("Apply the latest GitHub update now? Local config.json, models.json, and settings.json will be preserved.")) {
+    return;
+  }
+  const btn = el("update-install-button");
+  btn.disabled = true;
+  el("update-status-message").textContent = "Updating from GitHub…";
+  try {
+    const info = await request("/api/update/install", { method: "POST", body: "{}" });
+    renderUpdateInfo(info);
+    toast(info.msg || "Update applied — restart Launchpad");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
   }
 });
 

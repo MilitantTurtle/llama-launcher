@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Local Model Launchpad</title>
   <link rel="icon" href="/favicon-launchpad.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=20261228-swampnet">
+  <link rel="stylesheet" href="/styles.css?v=20261228-wizard">
 </head>
 <body>
   <div class="ambient ambient-one"></div>
@@ -173,8 +173,9 @@
       </label>
       <div class="toolbar-actions">
         <div class="filter-row" id="filters"></div>
+        <button class="button toolbar-wizard-button" id="easy-wizard-button" type="button">Easy Setup Wizard</button>
         <button class="button secondary toolbar-guide-button" id="setup-guide-button" type="button">Setup &amp; Quant Guide</button>
-        <button class="button add-model-button" id="add-model-button" type="button">+ Add model</button>
+        <button class="button secondary add-model-button" id="add-model-button" type="button">+ Add model</button>
       </div>
     </section>
 
@@ -392,7 +393,132 @@
       </div>
     </div>
   </div>
+  <div class="modal hidden" id="easy-wizard-modal" role="dialog" aria-modal="true" aria-labelledby="easy-wizard-title">
+    <div class="modal-card wizard-modal-card">
+      <div class="modal-header">
+        <div>
+          <p class="eyebrow">GUIDED MODEL &amp; PROFILE SETUP</p>
+          <h2 id="easy-wizard-title">Easy Setup Wizard</h2>
+          <p>Set up a recommended model, import existing Strata or GGUF models, and pick ready-made profiles — no JSON editing.</p>
+        </div>
+        <button class="modal-close" id="easy-wizard-close" type="button" aria-label="Close Easy Setup Wizard">&times;</button>
+      </div>
+      <div class="wizard-steps" id="wizard-steps-bar" aria-label="Wizard progress">
+        <span class="wizard-step active" data-step="1">1. Hardware &amp; Model</span>
+        <span class="wizard-step" data-step="2">2. Engine</span>
+        <span class="wizard-step" data-step="3">3. Find Files</span>
+        <span class="wizard-step" data-step="4">4. Profiles</span>
+      </div>
+
+      <div class="wizard-pane" id="wizard-pane-1">
+        <div class="advisor-hardware-strip" id="wizard-hw-strip">
+          <div class="loading-card">Detecting GPU, VRAM, RAM, free disk space, and Strata…</div>
+        </div>
+        <div class="wizard-warn-banner hidden" id="wizard-disk-warning"></div>
+        <div class="wizard-section hidden" id="wizard-strata-imports-section">
+          <span class="section-label">ALREADY PREPARED IN STRATA — ONE-CLICK IMPORT</span>
+          <div class="wizard-import-list" id="wizard-strata-imports"></div>
+        </div>
+        <div class="wizard-section">
+          <span class="section-label">RECOMMENDED FOR YOUR HARDWARE</span>
+          <div class="wizard-pick-banner" id="wizard-primary-pick"></div>
+        </div>
+        <div class="wizard-choice-row">
+          <button class="button" id="wizard-choose-recommended" type="button">Set up recommended model &rarr;</button>
+          <button class="button secondary" id="wizard-choose-existing" type="button">I already have a model file or folder &rarr;</button>
+        </div>
+      </div>
+
+      <div class="wizard-pane hidden" id="wizard-pane-2">
+        <span class="section-label">CHOOSE HOW TO RUN THIS MODEL</span>
+        <div class="wizard-choice-grid" id="wizard-engine-choices">
+          <label class="wizard-engine-card" id="wizard-engine-strata-card">
+            <input type="radio" name="wizard-engine" value="strata" id="wizard-engine-strata">
+            <div>
+              <strong>Strata engine <span class="evidence-badge measured">Optional · Faster</span></strong>
+              <p id="wizard-engine-strata-note">Runs Qwen 4 35B A3B GSQ-RCO with MTP drafting (~100 tok/s measured on 8 GB RTX 3060 Ti + 32 GB RAM).</p>
+            </div>
+          </label>
+          <label class="wizard-engine-card">
+            <input type="radio" name="wizard-engine" value="llama.cpp" id="wizard-engine-llama" checked>
+            <div>
+              <strong>llama.cpp <span class="evidence-badge estimated">Works everywhere</span></strong>
+              <p>Standard GGUF engine. Works with any model and any GPU or CPU fallback.</p>
+            </div>
+          </label>
+        </div>
+        <div class="wizard-section" id="wizard-strata-config-box">
+          <span class="section-label">STRATA CONTROL FOLDER (OPTIONAL)</span>
+          <p class="form-note">Point at Strata's <code>control</code> folder (the folder containing <code>python\python.exe</code> and <code>serve\</code>). Need Strata? <a class="inline-link" href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Get Strata on GitHub (MIT) &#8599;</a></p>
+          <div class="file-picker-row">
+            <input id="wizard-strata-control-input" placeholder="C:\path\to\Strata\control" autocomplete="off">
+            <button class="button secondary file-picker-button" id="wizard-strata-control-browse" type="button">Browse&hellip;</button>
+            <button class="button secondary" id="wizard-strata-control-save" type="button">Save</button>
+          </div>
+          <p class="form-note" id="wizard-strata-status"></p>
+        </div>
+      </div>
+
+      <div class="wizard-pane hidden" id="wizard-pane-3">
+        <span class="section-label">LOCATE EXISTING MODEL FILES OR SCAN A FOLDER</span>
+        <div class="file-picker-row">
+          <input id="wizard-search-input" placeholder="Choose a .gguf file or a folder containing models" autocomplete="off">
+          <button class="button secondary file-picker-button" id="wizard-browse-gguf" type="button">Browse GGUF&hellip;</button>
+          <button class="button secondary file-picker-button" id="wizard-browse-folder" type="button">Scan Folder&hellip;</button>
+        </div>
+        <div class="wizard-section hidden" id="wizard-strata-data-row">
+          <label>Strata data folder (optional — where <code>Models\</code> and <code>packs\</code> live)</label>
+          <div class="file-picker-row">
+            <input id="wizard-strata-data-input" placeholder="Optional Strata data folder" autocomplete="off">
+            <button class="button secondary file-picker-button" id="wizard-browse-strata-data" type="button">Browse&hellip;</button>
+          </div>
+        </div>
+        <div class="wizard-inline-actions">
+          <button class="button secondary" id="wizard-scan-btn" type="button">Scan files</button>
+        </div>
+        <div class="wizard-section hidden" id="wizard-folder-models-section">
+          <span class="section-label">MODELS FOUND IN FOLDER — CLICK ONE TO SELECT</span>
+          <div class="wizard-import-list" id="wizard-folder-models"></div>
+        </div>
+        <div class="wizard-files-report" id="wizard-files-report"></div>
+        <div class="wizard-section hidden" id="wizard-strata-prep-box">
+          <span class="section-label">STRATA PREPARATION</span>
+          <p class="form-note">Strata prepared files were not found yet. Preview what Strata will download or prepare first — nothing is downloaded until you confirm.</p>
+          <div class="wizard-inline-actions">
+            <button class="button secondary" id="wizard-strata-plan-btn" type="button">Preview Strata plan (--plan)</button>
+            <button class="button secondary" id="wizard-strata-prepare-btn" type="button">Download / Prepare with Strata</button>
+          </div>
+          <pre class="wizard-plan-output hidden" id="wizard-strata-plan-output"></pre>
+        </div>
+      </div>
+
+      <div class="wizard-pane hidden" id="wizard-pane-4">
+        <span class="section-label">CHOOSE READY-MADE PROFILES</span>
+        <label class="preset-name-field">Model card name
+          <input id="wizard-card-name" maxlength="100" autocomplete="off" placeholder="Qwen 4 35B A3B GSQ-RCO">
+        </label>
+        <div class="wizard-profiles-list" id="wizard-profiles-list"></div>
+        <p class="form-note" id="wizard-step4-note">Models are backed up and saved atomically — existing cards, profiles, and settings are never overwritten.</p>
+      </div>
+
+      <div class="wizard-pane hidden" id="wizard-pane-done">
+        <div class="wizard-done-box" id="wizard-done-summary"></div>
+        <div class="wizard-choice-row">
+          <button class="button" id="wizard-launch-now" type="button">Launch model now</button>
+          <button class="button secondary" id="wizard-add-another" type="button">Add another model</button>
+          <button class="button secondary" id="wizard-done-close" type="button">Done</button>
+        </div>
+      </div>
+
+      <div class="modal-actions" id="wizard-footer-actions">
+        <button class="button secondary hidden" id="wizard-back-btn" type="button">&larr; Back</button>
+        <button class="button secondary" id="wizard-cancel-btn" type="button">Cancel</button>
+        <button class="button hidden" id="wizard-next-btn" type="button">Next &rarr;</button>
+        <button class="button hidden" id="wizard-create-btn" type="button">Create model card</button>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=20261228-swampnet" defer></script>
+  <script src="/app.js?v=20261228-wizard" defer></script>
 </body>
 </html>

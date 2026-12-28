@@ -34,6 +34,10 @@ import struct
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+import updater as github_updater
+import version as app_version
+import wizard as setup_wizard
+
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -1143,6 +1147,73 @@ def choose_gguf_file(initial_path: str, default_directory: Path, title: str) -> 
     return str(selected_path)
 
 
+def choose_directory(initial_path: str, default_directory: Path, title: str) -> str | None:
+    if os.name != "nt":
+        raise RuntimeError("The native folder picker is available on Windows only")
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise RuntimeError("The Python installation does not include the Windows folder picker") from exc
+
+    initial_directory = default_directory
+    if initial_path:
+        candidate = Path(initial_path).expanduser()
+        if candidate.is_dir():
+            initial_directory = candidate
+        elif candidate.parent.is_dir():
+            initial_directory = candidate.parent
+
+    root = None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askdirectory(
+            parent=root,
+            title=title,
+            initialdir=str(initial_directory),
+        )
+    except tk.TclError as exc:
+        raise RuntimeError(f"Unable to open the Windows folder picker: {exc}") from exc
+    finally:
+        if root is not None:
+            root.destroy()
+
+    if not selected:
+        return None
+    selected_path = Path(selected).resolve()
+    if not selected_path.is_dir():
+        raise ValueError("Choose an existing folder")
+    return str(selected_path)
+
+
+def save_strata_control_dir(config: dict, raw_control_dir: str) -> dict:
+    """Validate and atomically persist `strata.control_dir` in config.json without disturbing other keys."""
+    control = setup_wizard.validate_strata_control_dir(raw_control_dir)
+    if CONFIG_PATH.is_file():
+        disk_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(disk_cfg, dict):
+            raise ValueError("config.json must contain a JSON object")
+    else:
+        disk_cfg = {}
+    strata_cfg = dict(disk_cfg.get("strata") or {}) if isinstance(disk_cfg.get("strata"), dict) else {}
+    strata_cfg["control_dir"] = str(control)
+    strata_cfg.setdefault("outside_port", int((config.get("strata") or {}).get("outside_port", 8091)))
+    disk_cfg["strata"] = strata_cfg
+    if CONFIG_PATH.is_file():
+        temp_path = CONFIG_PATH.with_suffix(".json.tmp")
+        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(disk_cfg, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, CONFIG_PATH)
+    config["strata"] = dict(strata_cfg)
+    LOGGER.info("Saved Strata control_dir=%s", control)
+    return setup_wizard.detect_strata_install(str(control))
+
+
 def normalized_ip_address(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         address = ipaddress.ip_address(value.split("%", 1)[0])
@@ -1611,42 +1682,19 @@ def recommend_quants_for_system(
             if best_pick is not None and runner_up is not None:
                 break
 
-    if vram_gib >= 20:
-        tier_name = "High VRAM (20+ GB)"
-        starter_picks = [
-            {"use_case": "Fast coding & general (Full GPU)", "model": "Qwen 3.6 27B / Qwen 3.8 27B", "quant": "Q4_K_M or IQ4_XS", "notes": "Fits completely in VRAM with generous context."},
-            {"use_case": "Large MoE (Full/near-full GPU)", "model": "Qwen 4 35B A3B / Qwen 3.6 35B A3B", "quant": "UD-Q4_K_XL or Q4_K_M", "notes": "3B active params; enable MTP on Qwen 4 if VRAM allows."},
-        ]
-    elif vram_gib >= 11:
-        tier_name = "Mid-High VRAM (11–19 GB)"
-        starter_picks = [
-            {"use_case": "Fast daily coding (Full GPU)", "model": "Qwen 3.5 9B / Gemma 4 12B QAT", "quant": "Q6_K or Q4_K_M", "notes": "Full GPU with 64K+ context headroom."},
-            {"use_case": "Top reasoning/coding MoE", "model": "Qwen 4 35B A3B / Qwen 3.6 35B A3B", "quant": "UD-Q4_K_XL or IQ3_XXS (GSQ-RCO)", "notes": "Offloads experts to RAM; set batch/ubatch 2048."},
-        ]
-    elif vram_gib >= 6.5:
-        tier_name = "8 GB VRAM class" + (" + 24+ GB RAM" if ram_gib >= 24 else "")
-        starter_picks = [
-            {"use_case": "Fast full-GPU all-rounder", "model": "Qwen 3.5 9B / Gemma 4 E4B", "quant": "Q4_K_M or UD-Q4_K_XL", "notes": "Keeps all layers in 8 GB VRAM."},
-            {"use_case": "Best coding & reasoning (MoE offload)" if ram_gib >= 24 else "Compact 12B tight GPU fit", "model": "Qwen 4 35B A3B GSQ-RCO" if ram_gib >= 24 else "Gemma 4 12B QAT", "quant": "IQ3_XXS + BF16/Q8_0 --ple" if ram_gib >= 24 else "Q4_0", "notes": "Uses SSD n-gram (--ple) + RAM offload with batch/ubatch 2048." if ram_gib >= 24 else "Tight VRAM fit; avoid spilling to system RAM."},
-            {"use_case": "Experimental 27B full-GPU", "model": "Ternary Bonsai 2.5 27B", "quant": "PTQ1_0 (PrismML fork)", "notes": "Use PrismML build, -ngl 99, --fit off, batch 512/256, 32K max context."},
-        ]
-    elif vram_gib >= 3.5:
-        tier_name = "Entry GPU (4–6 GB VRAM)"
-        starter_picks = [
-            {"use_case": "Fast GPU-fit coding/chat", "model": "Qwen 3.5 4B / Gemma 4 E4B", "quant": "Q4_K_M or IQ4_XS", "notes": "Keeps active weights in 4–6 GB VRAM."},
-            {"use_case": "Ultra-light tool use", "model": "MiniCPM5 1B / Qwen 3.5 2B–4B", "quant": "Q8_0 or Q6_K", "notes": "High precision at tiny footprint."},
-        ]
-    else:
-        tier_name = "CPU / System RAM only"
-        starter_picks = [
-            {"use_case": "Small fast CPU model", "model": "Qwen 3.5 4B / MiniCPM5 1B", "quant": "Q4_K_M or Q5_K_M", "notes": "Select --device none if no GPU accelerator is available."},
-            {"use_case": "Small-active MoE on RAM", "model": "Qwen 4 35B A3B (if 32+ GB RAM)", "quant": "IQ3_XXS or Q2_K_XL", "notes": "Only 3B active params per token, though prefill is slower without GPU."},
-        ]
+    picks_report = setup_wizard.recommend_hardware_picks(
+        vram_mib,
+        ram_mib,
+        has_nvidia=None,
+        disk_free_gib=setup_wizard.detect_disk_space(APP_DIR).get("free_gib"),
+    )
+    tier_name = picks_report["tier"]
+    starter_picks = picks_report["starter_picks"]
 
     tips = [
         "Dense models perform best when 100% of layers and KV cache stay inside VRAM (<= 85-90% of total VRAM).",
-        "MoE models with small active parameters (like 35B-A3B) offload well to system RAM: keep --fit on and raise batch/ubatch to 2048/2048 for faster prompt prefill.",
-        "For Qwen 4 GSQ-RCO quants, keep the n-gram (--ple) table on an NVMe/SATA SSD so llama.cpp lazy-reads rows on demand without filling RAM.",
+        "MoE models with small active parameters (like Qwen 4 35B-A3B) offload well to system RAM: on llama.cpp keep --fit on and raise batch/ubatch to 2048/2048; on NVIDIA GPUs, optional Strata with MTP runs 3-4x faster.",
+        "For Qwen 4 GSQ-RCO quants, keep the n-gram (--ple) table on an NVMe/SATA SSD (~57 GB for llama.cpp, ~75 GB with Strata prepared files) so it memory-maps fast without filling RAM.",
         "PTQ1_0 / PQ2_0 ternary models require the PrismML llama.cpp fork registered under server.builds in config.json.",
     ]
     return {
@@ -1656,6 +1704,9 @@ def recommend_quants_for_system(
         "vram_budget_gib": round(vram_budget, 1),
         "ram_budget_gib": round(ram_budget, 1),
         "estimated_kv_gib": round(kv_gib, 2),
+        "disk_free_gib": picks_report.get("disk_free_gib"),
+        "disk_warning": picks_report.get("disk_warning"),
+        "primary_pick": picks_report.get("primary_pick"),
         "best_pick": best_pick,
         "runner_up": runner_up,
         "evaluations": evaluations,
@@ -1665,38 +1716,7 @@ def recommend_quants_for_system(
 
 
 def sourcing_guide_payload() -> dict:
-    return {
-        "runtimes": [
-            {
-                "name": "Official llama.cpp (Recommended)",
-                "url": "https://github.com/ggml-org/llama.cpp/releases",
-                "summary": "Download the latest Windows prebuilt archive: win-cuda-12.4-x64 + cudart-llama-bin-win-cuda-12.4-x64 for NVIDIA GPUs, win-vulkan-x64 for AMD/Intel/mixed GPUs, or win-cpu-x64 for CPU. Use v1.1.1 (b12977) or newer for Qwen 4, --ple, and MTP.",
-            },
-            {
-                "name": "PrismML llama.cpp fork (Ternary only)",
-                "url": "https://huggingface.co/prism-ml",
-                "summary": "Only needed if you run PTQ1_0 / PQ2_0 ternary models (such as Ternary Bonsai 2.5 27B). Extract to its own folder and add it under server.builds in config.json so Launchpad switches builds per model card.",
-            },
-        ],
-        "model_sources": [
-            {
-                "name": "Trending GGUF models on Hugging Face",
-                "url": "https://huggingface.co/models?library=gguf&pipeline_tag=text-generation&sort=trending",
-                "summary": "Browse recent open-weight models packaged in GGUF format. Reputable quant repos include Qwen, google, unsloth, bartowski, ggml-org, and ISTA-DASLab (GSQ-RCO).",
-            },
-            {
-                "name": "Qwen 4 35B A3B (GSQ-RCO GGUFs)",
-                "url": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
-                "summary": "Non-uniform GGUFs tuned for low-VRAM + MoE offload. Download one model shard (e.g. IQ3_XXS-00001-of-00002.gguf) plus ngram/Qwen4-35B-A3B-ngram-BF16.gguf (or Q8_0.gguf for smaller disk usage) on an SSD.",
-            },
-        ],
-        "companion_files": [
-            {"label": "Main model (.gguf)", "detail": "Required. If split across multiple parts (-00001-of-0000N.gguf), keep all numbered shards in the same folder and select part 00001."},
-            {"label": "Vision projector (mmproj-*.gguf)", "detail": "Optional. Download only if you want image inputs; pick it in Projector GGUF path."},
-            {"label": "N-gram / PLE shard (--ple)", "detail": "Required for Qwen 4 GSQ-RCO when using the shared ngram/*.gguf file instead of renaming a -00002 shard. Place on an SSD and select it in N-gram / PLE shard path."},
-            {"label": "MTP speculative draft head", "detail": "Built into Qwen 4 GGUFs (layer blk.40). Turn on the MTP checkbox / toggle if your GPU has headroom and benchmark speed."},
-        ],
-    }
+    return setup_wizard.sourcing_guide_data()
 
 
 def _read_gguf_header_summary(path: Path) -> dict:
@@ -3156,7 +3176,31 @@ class ModelRegistry:
                 return candidate
 
             profiles: list[dict] = []
-            if copy_source is not None:
+            wizard_profiles = payload.get("wizard_profiles")
+            raw_strata = payload.get("strata")
+            card_engine = payload.get("engine")
+            if card_engine is not None and card_engine not in ENGINES:
+                raise ValueError(f"engine must be one of: {', '.join(ENGINES)}")
+            if wizard_profiles is not None:
+                if not isinstance(wizard_profiles, list) or not wizard_profiles:
+                    raise ValueError("wizard_profiles must be a non-empty list")
+                for raw_profile in wizard_profiles:
+                    if not isinstance(raw_profile, dict):
+                        raise ValueError("Each wizard profile must be an object")
+                    prof = copy.deepcopy(raw_profile)
+                    prof["id"] = unique_profile_id(str(prof.get("name") or "default"))
+                    prof["vision"] = bool(prof.get("vision", False)) and bool(mmproj_path)
+                    if prof.get("engine") == "strata" and not raw_strata:
+                        raise ValueError("Strata profiles require a strata block")
+                    if prof.get("mtp") and not (
+                        (prof.get("engine") == "strata" and isinstance(raw_strata, dict) and raw_strata.get("mtp_path"))
+                        or (prof.get("engine") != "strata" and mtp_supported)
+                    ):
+                        prof["mtp"] = False
+                    if no_mmap and prof.get("engine") != "strata":
+                        prof["no_mmap"] = True
+                    profiles.append(prof)
+            elif copy_source is not None:
                 source_profiles = copy_source["profiles"]
                 if not mmproj_path:
                     # Image-only profiles make no sense without a projector; keep them only if nothing else is left.
@@ -3176,6 +3220,8 @@ class ModelRegistry:
                     profiles.append(profile)
             elif preset and preset["profiles"]:
                 for library_profile in preset["profiles"]:
+                    if library_profile.get("engine") == "strata" and not raw_strata:
+                        continue
                     profile_sampling = dict(sampling)
                     profile_sampling.update(normalize_options(library_profile["sampling"]))
                     profile = {
@@ -3188,10 +3234,10 @@ class ModelRegistry:
                         "preset_source": "creator-reference" if preset.get("preset_status") == "reference" else "creator-model-card",
                     }
                     profile.update(normalize_options(library_profile.get("generation", {})))
-                    for key in ("context", "performance", "extra_args"):
+                    for key in ("context", "performance", "extra_args", "engine", "mtp", "strata"):
                         if key in library_profile:
                             profile[key] = copy.deepcopy(library_profile[key])
-                    if no_mmap:
+                    if no_mmap and profile.get("engine") != "strata":
                         profile["no_mmap"] = True
                     profiles.append(profile)
             else:
@@ -3224,6 +3270,10 @@ class ModelRegistry:
                 model["ple_path"] = ple_path
             if server_build:
                 model["server_build"] = server_build
+            if raw_strata is not None:
+                model["strata"] = copy.deepcopy(raw_strata)
+            if card_engine:
+                model["engine"] = card_engine
             if mtp_supported:
                 model["mtp_supported"] = True
                 if mtp_draft_n_max != MTP_DEFAULT_DRAFT_N_MAX:
@@ -3233,28 +3283,19 @@ class ModelRegistry:
                 model["preset_source_url"] = preset["source"]["url"]
                 if preset.get("settings_note") and preset["profiles"]:
                     model["settings_note"] = preset["settings_note"]
+            elif payload.get("preset_library_id"):
+                model["preset_library_id"] = str(payload["preset_library_id"])
+                if payload.get("preset_source_url"):
+                    model["preset_source_url"] = str(payload["preset_source_url"])
             if copy_source is not None:
                 model["profiles_copied_from"] = copy_source["id"]
-            profile_ids = set(existing_profile_ids)
-            self._validate_model(model, profile_ids)
-
             updated = copy.deepcopy(self.data)
             updated["models"].append(model)
-            self.backup_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            shutil.copy2(self.path, self.backup_dir / f"models-{stamp}.json")
-            temp_path = self.path.with_suffix(".json.tmp")
-            with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
-                json.dump(updated, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_path, self.path)
-            self.reload()
+            self._write_registry(updated)
             first_profile_id = profiles[0]["id"]
             LOGGER.info(
-                "Added model: id=%s profiles=%s preset=%s confirmed=%s copied_from=%s path=%s",
-                model_id, len(profiles), preset["id"] if preset else None, preset_confirmed, copy_from_id, model_path,
+                "Added model: id=%s profiles=%s preset=%s confirmed=%s copied_from=%s engine=%s path=%s",
+                model_id, len(profiles), preset["id"] if preset else payload.get("preset_library_id"), preset_confirmed, copy_from_id, card_engine or "llama.cpp", model_path,
             )
             return next(item for item in self.catalog() if item["id"] == first_profile_id)
 
@@ -4297,6 +4338,7 @@ class LauncherHTTPServer(ThreadingHTTPServer):
         self.settings_lock = threading.RLock()
         self.service_lock = threading.RLock()
         self.file_picker_lock = threading.Lock()
+        self.updater = github_updater.Updater(APP_DIR)
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -4429,7 +4471,45 @@ class RequestHandler(BaseHTTPRequestHandler):
                 ],
                 "cache_types": CACHE_TYPES,
                 "self_contained": True,
+                "version": app_version.VERSION,
+                "strata_configured": bool(self.server.manager.strata_paths()[0]),
                 "local_file_picker": os.name == "nt" and self._client_is_local_machine(),
+            })
+            return
+        if route == "/api/update":
+            self._json(HTTPStatus.OK, self.server.updater.info())
+            return
+        if route == "/api/wizard/state":
+            hardware = detect_hardware_profile(self.server.config["server"]["executable"])
+            gpus = hardware.get("gpus") or []
+            has_nvidia = any("nvidia" in str(g).lower() or "rtx" in str(g).lower() or "gtx" in str(g).lower() or "cuda" in str(g).lower() for g in gpus)
+            disk = setup_wizard.detect_disk_space(registered_model_directory(self.server.registry))
+            picks = setup_wizard.recommend_hardware_picks(
+                hardware.get("vram_total_mib"),
+                hardware.get("ram_total_mib"),
+                has_nvidia=has_nvidia,
+                disk_free_gib=disk.get("free_gib"),
+            )
+            configured_strata = str((self.server.config.get("strata") or {}).get("control_dir") or "")
+            strata_info = setup_wizard.detect_strata_install(configured_strata)
+            existing_paths = {
+                str(m.get("model_path") or "")
+                for m in self.server.registry.data.get("models", [])
+                if m.get("model_path")
+            }
+            strata_models = setup_wizard.discover_strata_installed_models(existing_model_paths=existing_paths)
+            self._json(HTTPStatus.OK, {
+                "hardware": {**hardware, "has_nvidia": has_nvidia},
+                "disk": disk,
+                "recommendations": picks,
+                "strata": strata_info,
+                "strata_configured": bool(self.server.manager.strata_paths()[0]),
+                "strata_models": strata_models,
+                "existing_model_count": len(self.server.registry.data.get("models", [])),
+                "server_builds": [
+                    {key: build[key] for key in ("id", "label", "note", "only_files", "available")}
+                    for build in self.server.manager.server_builds()
+                ],
             })
             return
         if route == "/api/settings":
@@ -4677,8 +4757,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self._error(HTTPStatus.FORBIDDEN, "The native file picker is available only on the Launchpad computer")
                     return
                 kind = body.get("kind")
-                if kind not in {"model", "projector", "ple"}:
-                    raise ValueError("kind must be model, projector, or ple")
+                if kind not in {"model", "projector", "ple", "folder", "strata_control", "strata_data"}:
+                    raise ValueError("kind must be model, projector, ple, folder, strata_control, or strata_data")
                 initial_path = body.get("initial_path", "")
                 if not isinstance(initial_path, str) or len(initial_path) > 1000:
                     raise ValueError("initial_path is invalid")
@@ -4686,14 +4766,161 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "model": "Choose model GGUF",
                     "projector": "Choose projector GGUF",
                     "ple": "Choose N-gram / PLE shard GGUF",
+                    "folder": "Choose folder with existing GGUF models",
+                    "strata_control": "Choose Strata's control folder (contains python and serve)",
+                    "strata_data": "Choose Strata data folder (contains Models and packs)",
                 }
                 with self.server.file_picker_lock:
-                    path = choose_gguf_file(
-                        initial_path,
-                        registered_model_directory(self.server.registry),
-                        titles[kind],
-                    )
+                    if kind in {"folder", "strata_control", "strata_data"}:
+                        path = choose_directory(
+                            initial_path,
+                            registered_model_directory(self.server.registry),
+                            titles[kind],
+                        )
+                    else:
+                        path = choose_gguf_file(
+                            initial_path,
+                            registered_model_directory(self.server.registry),
+                            titles[kind],
+                        )
                 self._json(HTTPStatus.OK, {"path": path})
+                return
+            if route == "/api/update/check":
+                self._json(HTTPStatus.OK, self.server.updater.check(force=True))
+                return
+            if route == "/api/update/install":
+                if self.server.manager.status()["status"] == "running":
+                    raise RuntimeError("Stop the running model before installing a Launchpad update")
+                self._json(HTTPStatus.OK, self.server.updater.apply_update())
+                return
+            if route == "/api/wizard/strata-config":
+                control_dir = str(body.get("control_dir") or "").strip()
+                with self.server.settings_lock:
+                    strata_info = save_strata_control_dir(self.server.config, control_dir)
+                existing_paths = {
+                    str(m.get("model_path") or "")
+                    for m in self.server.registry.data.get("models", [])
+                    if m.get("model_path")
+                }
+                strata_models = setup_wizard.discover_strata_installed_models(existing_model_paths=existing_paths)
+                self._json(HTTPStatus.OK, {"strata": strata_info, "strata_models": strata_models})
+                return
+            if route == "/api/wizard/scan":
+                search_path = str(body.get("search_path") or "").strip()
+                strata_data_dir = str(body.get("strata_data_dir") or "").strip()
+                preferred_model_id = str(body.get("preferred_model_id") or "").strip()
+                engine = str(body.get("engine") or "llama.cpp").strip()
+                existing_paths = {
+                    str(m.get("model_path") or "")
+                    for m in self.server.registry.data.get("models", [])
+                    if m.get("model_path")
+                }
+                discovered = setup_wizard.discover_model_files(
+                    search_path,
+                    strata_data_dir=strata_data_dir,
+                    preferred_model_id=preferred_model_id,
+                )
+                folder_models = []
+                if search_path and Path(search_path).is_dir():
+                    folder_models = setup_wizard.scan_folder_for_models(search_path, existing_model_paths=existing_paths)
+                preset_match = None
+                if discovered["model_path"]:
+                    preset_match = self.server.registry.preset_library.public_match(
+                        discovered["model_path"],
+                        discovered["name"],
+                        discovered["mmproj_path"],
+                    )
+                profile_options = setup_wizard.wizard_profile_options(
+                    is_qwen4=discovered["is_qwen4"],
+                    engine=engine,
+                    has_mmproj=bool(discovered["mmproj_path"]),
+                    has_strata_files=bool(discovered["strata"]["ready"]),
+                )
+                self._json(HTTPStatus.OK, {
+                    "discovered": discovered,
+                    "folder_models": folder_models,
+                    "preset_match": preset_match,
+                    "profile_options": profile_options,
+                })
+                return
+            if route == "/api/wizard/strata-plan":
+                control_dir = str(body.get("control_dir") or (self.server.config.get("strata") or {}).get("control_dir") or "").strip()
+                plan = setup_wizard.preview_strata_plan(
+                    control_dir,
+                    data_dir=str(body.get("data_dir") or ""),
+                    model_path=str(body.get("model_path") or ""),
+                    family=str(body.get("family") or "qwen4-35b-a3b"),
+                    model=str(body.get("model") or "gsq-rco-iq3_xxs"),
+                    vision=bool(body.get("vision", False)),
+                )
+                self._json(HTTPStatus.OK, plan)
+                return
+            if route == "/api/wizard/strata-prepare":
+                if self.server.manager.status()["status"] == "running":
+                    raise RuntimeError("Stop the running model before preparing Strata files")
+                control_dir = str(body.get("control_dir") or (self.server.config.get("strata") or {}).get("control_dir") or "").strip()
+                outside_port = int((self.server.config.get("strata") or {}).get("outside_port", 8091))
+                result = setup_wizard.prepare_strata_model(
+                    control_dir,
+                    data_dir=str(body.get("data_dir") or ""),
+                    model_path=str(body.get("model_path") or ""),
+                    family=str(body.get("family") or "qwen4-35b-a3b"),
+                    model=str(body.get("model") or "gsq-rco-iq3_xxs"),
+                    vision=bool(body.get("vision", False)),
+                    port=outside_port,
+                )
+                self._json(HTTPStatus.OK, result)
+                return
+            if route == "/api/wizard/create":
+                model_path = str(body.get("model_path") or "").strip()
+                engine = str(body.get("engine") or "llama.cpp").strip()
+                control_dir = str(body.get("strata_control_dir") or "").strip()
+                if engine == "strata" and control_dir:
+                    with self.server.settings_lock:
+                        save_strata_control_dir(self.server.config, control_dir)
+                builds = self.server.config.get("_server_builds", {})
+                requested_build = str(body.get("server_build") or "default").strip() or "default"
+                if requested_build == "default" and model_path:
+                    # Auto-select matching only_files build or PrismML for ternary files
+                    for bid, binfo in builds.items():
+                        pat = binfo.get("only_files")
+                        if pat and re.search(pat, Path(model_path).name, re.IGNORECASE):
+                            requested_build = bid
+                            break
+                    if requested_build == "default" and re.search(r"ptq1_0|pq2_0", Path(model_path).name, re.IGNORECASE) and "prismml" in builds:
+                        requested_build = "prismml"
+                if requested_build != "default" and requested_build not in builds:
+                    raise ValueError(f"Unknown llama.cpp build: {requested_build}")
+                if model_path and engine != "strata":
+                    check_build_for_file(builds, requested_build, model_path)
+                matched = self.server.registry.preset_library.match(
+                    model_path,
+                    str(body.get("name") or ""),
+                    str(body.get("mmproj_path") or ""),
+                ) if model_path else None
+                payload = setup_wizard.build_wizard_card_payload(
+                    model_path=model_path,
+                    engine=engine,
+                    name=str(body.get("name") or ""),
+                    family=str(body.get("family") or ""),
+                    alias=str(body.get("alias") or ""),
+                    quant=str(body.get("quant") or ""),
+                    ple_path=str(body.get("ple_path") or ""),
+                    mmproj_path=str(body.get("mmproj_path") or ""),
+                    strata=body.get("strata") if isinstance(body.get("strata"), dict) else None,
+                    selected_profiles=body.get("selected_profiles") if isinstance(body.get("selected_profiles"), list) else None,
+                    server_build=requested_build,
+                    preset_id=matched["id"] if matched else None,
+                    preset_profiles=matched["profiles"] if matched else None,
+                    preset_source_url=(matched.get("source") or {}).get("url", "") if matched else "",
+                    is_moe_offload=bool(body.get("is_moe_offload", False)),
+                )
+                item = self.server.registry.add_model(payload)
+                self._json(HTTPStatus.CREATED, {
+                    "model": item,
+                    "created_profiles": len(payload["wizard_profiles"]),
+                    "catalog": self.server.registry.catalog(),
+                })
                 return
             if route == "/api/models":
                 requested_build = (body.get("server_build") or "default") if isinstance(body, dict) else "default"
@@ -4845,6 +5072,7 @@ class WindowsTrayIcon:
     CMD_APPLY_OPTIONS = 1009
     CMD_GOOSE = 1010
     CMD_SWAMPNET = 1012
+    CMD_CHECK_UPDATES = 1013
     CMD_LAUNCH_BASE = 2000
     CMD_SERVICE_BASE = 3000
     CMD_OPTION_BASE = 4000
@@ -4864,6 +5092,7 @@ class WindowsTrayIcon:
         on_apply_options=None,
         on_open_goose=None,
         on_open_swampnet=None,
+        on_check_updates=None,
     ) -> None:
         self.url = url
         self.icon_path = icon_path
@@ -4878,6 +5107,7 @@ class WindowsTrayIcon:
         self.on_apply_options = on_apply_options
         self.on_open_goose = on_open_goose
         self.on_open_swampnet = on_open_swampnet
+        self.on_check_updates = on_check_updates
         self._launch_commands: dict[int, str] = {}
         self._service_commands: dict[int, tuple] = {}
         self._option_commands: dict[int, tuple] = {}
@@ -5114,6 +5344,9 @@ class WindowsTrayIcon:
         if command == self.CMD_SWAMPNET and self.on_open_swampnet is not None:
             threading.Thread(target=self.on_open_swampnet, name="launchpad-swampnet", daemon=True).start()
             return True
+        if command == self.CMD_CHECK_UPDATES and self.on_check_updates is not None:
+            threading.Thread(target=self.on_check_updates, name="launchpad-check-updates", daemon=True).start()
+            return True
         if command in self._launch_commands and self.on_launch is not None:
             profile_id = self._launch_commands[command]
             threading.Thread(
@@ -5284,6 +5517,9 @@ class WindowsTrayIcon:
                 user32.AppendMenuW(menu, self.MF_STRING, self.CMD_GOOSE, "Open Goose")
             if self.on_open_swampnet is not None:
                 user32.AppendMenuW(menu, self.MF_STRING, self.CMD_SWAMPNET, "Open Swampnet")
+            if self.on_check_updates is not None:
+                user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(menu, self.MF_STRING, self.CMD_CHECK_UPDATES, "Check for updates")
             user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, self.MF_STRING, self.CMD_QUIT, "Quit")
             point = wintypes.POINT()
@@ -5674,6 +5910,16 @@ def build_tray_handlers(
                 LOGGER.exception("Unable to open Swampnet")
                 emit("Swampnet failed", _format_tray_error(error), error=True)
 
+    def check_updates_from_tray() -> None:
+        LOGGER.info("GitHub update check requested from Windows tray")
+        result = server.updater.check(force=True)
+        if result.get("state") == "error":
+            emit("Update check failed", str(result.get("msg") or "Unknown error"), error=True)
+        elif result.get("state") == "available":
+            emit("Update available", str(result.get("msg") or "A newer version is available on GitHub"))
+        else:
+            emit("Launchpad updates", str(result.get("msg") or f"Up to date (v{app_version.VERSION})"))
+
     return {
         "stop": stop_from_tray,
         "restart": restart_from_tray,
@@ -5684,6 +5930,7 @@ def build_tray_handlers(
         "open_opencode": open_opencode,
         "open_goose": open_goose,
         "open_swampnet": open_swampnet,
+        "check_updates": check_updates_from_tray,
     }
 
 
@@ -5792,6 +6039,7 @@ def run() -> None:
             on_apply_options=tray_handlers["apply_options"],
             on_open_goose=tray_handlers["open_goose"],
             on_open_swampnet=tray_handlers["open_swampnet"],
+            on_check_updates=tray_handlers["check_updates"],
         )
         tray.start()
     PID_PATH.write_text(str(os.getpid()), encoding="ascii")

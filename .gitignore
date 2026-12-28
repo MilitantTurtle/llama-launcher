@@ -13,6 +13,8 @@ config.json
 models.json
 settings.json
 settings-backups/
+registry-backups/
+update-backups/
 logs/
 active-model.json
 managed-services.json
