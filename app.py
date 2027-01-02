@@ -5243,6 +5243,15 @@ class WindowsTrayIcon:
                 ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self.notify_data))
                 self.notify_data = None
 
+    def _restore_icon(self) -> None:
+        with self._notify_lock:
+            if self.notify_data is None:
+                return
+            if ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(self.notify_data)):
+                LOGGER.info("Windows tray icon restored after the taskbar was recreated")
+            else:
+                LOGGER.warning("Unable to restore the Windows tray icon")
+
     def show_notification(self, title: str, message: str, *, error: bool = False) -> bool:
         """Display a Windows taskbar balloon notification from the tray icon."""
         if os.name != "nt":
@@ -5710,6 +5719,10 @@ class WindowsTrayIcon:
             shell32.Shell_NotifyIconW.restype = wintypes.BOOL
             instance = kernel32.GetModuleHandleW(None)
             class_name = f"LocalModelLaunchpadTray_{os.getpid()}"
+            # Explorer broadcasts this when it rebuilds the taskbar, which drops every tray icon.
+            user32.RegisterWindowMessageW.argtypes = (wintypes.LPCWSTR,)
+            user32.RegisterWindowMessageW.restype = wintypes.UINT
+            taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
 
             @WNDPROC
             def window_proc(hwnd, message, wparam, lparam):
@@ -5725,6 +5738,9 @@ class WindowsTrayIcon:
                         return 0
                     if self._handle_command(command):
                         return 0
+                if taskbar_created and message == taskbar_created:
+                    self._restore_icon()
+                    return 0
                 if message == self.WM_CLOSE:
                     self._remove_icon()
                     user32.DestroyWindow(hwnd)
